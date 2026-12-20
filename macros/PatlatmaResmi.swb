@@ -1,0 +1,1056 @@
+' PatlatmaResmi.swb
+' Montajlarin patlatma teknik resmini kendi sablonunla olusturur (OtomatikTeknikResim'den ayri):
+'   - Izometrik gorunus, "Patlatma" gorunum durumunda (display state) ve patlatilmis halde.
+'   - Malzeme listesi (BOM): sadece ust seviye / sadece parcalar / girintili.
+'   - Parca numarasi balonlari (otomatik balon), BOM numaralariyla ayni.
+'   - Olcek: sayfaya sigan en buyuk ISO standart olcek (BOM icin yer ayrilir).
+'   - Kayit: montajin yanina <montaj adi>-Patlatma.SLDDRW (ek ayardan degistirilebilir).
+'   - Kademeli patlatma: OtomatikPatlatma cok bilesenli montaji kademelere bolduyse
+'     ("<konfig> Patlatma-1", "-2"... konfigurasyonlari) her kademe ayri sayfaya konur:
+'     o kademenin konfigurasyonu, gorunum durumu, patlatmasi, BOM'u ve balonlari.
+' Once OtomatikPatlatma.swb ile montaji patlat; patlatmasi olmayan montajlar atlanir (ayarla).
+' AYAR EKRANI: Genel, Gorunus, BOM, Balonlar, Gelismis sekmeleri. Son secimler hatirlanir.
+' Calistirma: Tools > Macro > Run > dosya turu *.swb > bu dosyayi sec.
+
+Option Explicit
+
+Const swDocASSEMBLY As Long = 2
+Const swOpenDocOptions_Silent As Long = 1
+Const swSaveAsCurrentVersion As Long = 0
+Const swSaveAsOptions_Silent As Long = 1
+Const swDefaultTemplateDrawing As Long = 10
+Const REG_APP As String = "SWMacros"
+Const REG_SEC As String = "PatlatmaResmi"
+Const MACRO_TITLE As String = "Patlatma Resmi"
+Const EDGE_PAD_MM As Double = 8
+
+Dim swApp As Object
+Dim fso As Object
+Dim opt As Object
+Dim defs As Object
+Dim skipDirs As Variant
+Dim hasAsm As Boolean, activeName As String
+Dim logText As String
+Dim keepOpen As Boolean
+Dim cntOk As Long, cntExist As Long, cntNoExpl As Long, cntFail As Long, cntNoBom As Long, cntNoBal As Long
+
+' ================= UYGULAMADAN CALISTIRMA (Montaj Editoru) =================
+' Uygulama makroyu calistirmadan once %TEMP%\MontajEditor_is.txt is dosyasini yazar
+' (UTF-16, satir basina ANAHTAR=deger). MACRO bu makronun adi ve EXPIRES gecmemisse
+' makro OTOMATIK modda calisir: pencere ve soru kutusu acmaz, degerleri is dosyasindan alir,
+' mesajlari RESULT dosyasina yazar. Is dosyasi okununca silinir. Elle calistirmada hicbir sey degismez.
+Dim appAuto As Boolean
+Dim appJob As Object
+
+Sub main()
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    AppInit "PatlatmaResmi"
+    InitDefaults
+    LoadSettings
+    AppOverlay opt
+
+    Dim r As Integer
+    If appAuto Then r = 1 Else r = ShowSettings()
+    If r = 0 Then Exit Sub
+    If r = -1 Then
+        If Not OldPrompts() Then Exit Sub
+    End If
+    If Not appAuto Then SaveSettings
+
+    If Not fso.FileExists(OptTxt("TEMPLATE")) Then
+        AppMsg TR("{S}ablon bulunamad{i}: ") & OptTxt("TEMPLATE"), vbExclamation, MACRO_TITLE
+        Exit Sub
+    End If
+    skipDirs = Split(OptTxt("SKIPDIRS"), ";")
+    cntOk = 0: cntExist = 0: cntNoExpl = 0: cntFail = 0: cntNoBom = 0: cntNoBal = 0
+    logText = ""
+
+    Dim active As Object, logFolder As String
+    Set active = swApp.ActiveDoc
+    If opt("SCOPE") = "active" Then
+        If Not IsSavedAsm(active) Then
+            AppMsg TR("A{c}{i}k bir montaj yok (ya da montaj hi{c} kaydedilmemi{s})."), vbExclamation, MACRO_TITLE
+            Exit Sub
+        End If
+        keepOpen = OptOn("KEEPOPEN")
+        logFolder = fso.GetParentFolderName(active.GetPathName)
+        DoOne active.GetPathName
+    Else
+        keepOpen = False
+        logFolder = OptTxt("FOLDER")
+        If Not fso.FolderExists(logFolder) Then
+            AppMsg TR("Klas{o}r bulunamad{i}: ") & logFolder, vbExclamation, MACRO_TITLE
+            Exit Sub
+        End If
+        ProcessFolder fso.GetFolder(logFolder)
+    End If
+    ShowSummary logFolder
+End Sub
+
+' ================= AYARLAR =================
+Sub InitDefaults()
+    Set defs = CreateObject("Scripting.Dictionary")
+    defs.CompareMode = 1
+    ' Genel
+    defs("SCOPE") = "active"
+    defs("FOLDER") = ""
+    defs("SUBFOLDERS") = "1"
+    defs("SKIPDIRS") = ""
+    defs("TEMPLATE") = ""
+    defs("SUFFIX") = "-Patlatma"
+    defs("OVERWRITE") = "0"
+    ' Gorunus
+    defs("DSNAME") = "Patlatma"
+    defs("STAGES") = "1"
+    defs("NOEXPL") = "skip"
+    defs("DISPMODE") = "shaded"
+    defs("VIEWPCT") = "65"
+    ' BOM
+    defs("BOM") = "1"
+    defs("BOMTYPE") = "2"
+    defs("BOMTPL") = ""
+    defs("BOMPOS") = "anchor"
+    ' Balonlar
+    defs("BALLOON") = "1"
+    defs("BLAYOUT") = "1"
+    defs("BSTYLE") = "1"
+    defs("BSIZE") = "2"
+    defs("IGNOREMULT") = "1"
+    defs("MAGNET") = "1"
+    ' Gelismis
+    defs("MRG_L") = "20"
+    defs("MRG_R") = "10"
+    defs("MRG_T") = "10"
+    defs("MRG_B") = "10"
+    defs("TBH") = "60"
+    defs("KEEPOPEN") = "1"
+    defs("REPORT") = "1"
+End Sub
+
+Sub LoadSettings()
+    LoadOpt
+    hasAsm = False
+    activeName = ""
+    Dim d As Object, p As String, t As Long
+    On Error Resume Next
+    Set d = swApp.ActiveDoc
+    If Not d Is Nothing Then
+        p = d.GetPathName
+        t = d.GetType
+    End If
+    On Error GoTo 0
+    If p <> "" Then
+        opt("FOLDER") = fso.GetParentFolderName(p)
+        If t = swDocASSEMBLY Then
+            hasAsm = True
+            activeName = fso.GetFileName(p)
+        End If
+    End If
+    If Not hasAsm Then opt("SCOPE") = "folder"
+    ' Sablon: son kullanilan, yoksa OtomatikTeknikResim'in sablonu, yoksa SolidWorks varsayilani
+    If OptTxt("TEMPLATE") = "" Then opt("TEMPLATE") = GetSetting(REG_APP, "OtomatikTeknikResim", "Template", "")
+    If OptTxt("TEMPLATE") = "" Then
+        On Error Resume Next
+        opt("TEMPLATE") = swApp.GetUserPreferenceStringValue(swDefaultTemplateDrawing)
+        On Error GoTo 0
+    End If
+End Sub
+
+Function ShowSettings() As Integer
+    Dim s As String, ps As String, res As String
+    ShowSettings = -1
+    On Error GoTo Fail
+    ps = TempPath("PatlatmaResmi_ayar.ps1")
+    res = TempPath("PatlatmaResmi_ayar.txt")
+    If fso.FileExists(res) Then fso.DeleteFile res, True
+
+    s = ""
+    PsHead s, res, TR("Patlat{i}lm{i}{s} izometrik g{o}r{u}n{u}{s}, malzeme listesi (BOM) ve balonlarla teknik resim. Se{c}imler hat{i}rlan{i}r.")
+    AddRaw s, "$ASMNAME = " & PsQ(activeName)
+    If hasAsm Then AddLn s, "$HASASM = $true" Else AddLn s, "$HASASM = $false"
+    AddLn s, "$KEEP = @('FOLDER', 'SCOPE', 'TEMPLATE', 'BOMTPL')"
+    AddLn s, "function Sync { $isF = ((GetVal 'SCOPE') -eq 'folder'); En 'FOLDER' $isF; En 'SUBFOLDERS' $isF; En 'SKIPDIRS' ($isF -and $C['SUBFOLDERS'].Checked); En 'KEEPOPEN' (-not $isF); $b = $C['BOM'].Checked; foreach ($k in 'BOMTYPE', 'BOMTPL', 'BOMPOS', 'VIEWPCT') { En $k $b }; $b = $C['BALLOON'].Checked; foreach ($k in 'BLAYOUT', 'BSTYLE', 'BSIZE', 'IGNOREMULT', 'MAGNET') { En $k $b } }"
+
+    ' --- Sekme 1: Genel ---
+    AddLn s, "$p = NewTab 'Genel'"
+    AddLn s, "Sec $p 'Hangi montajlar'"
+    AddLn s, "if ($HASASM) { $a = 'A{c}{i}k montaj (' + $ASMNAME + ')' } else { $a = 'A{c}{i}k montaj ({s}u an a{c}{i}k montaj yok)' }"
+    AddLn s, "Radio $p 'SCOPE' 'Kapsam' @(@('active', $a), @('folder', 'Klas{o}rdeki t{u}m montajlar')) 'Klas{o}r se{c}ilirse klas{o}rdeki t{u}m .SLDASM dosyalar{i}n{i}n (alt montajlar dahil) resmi {c}{i}kar{i}l{i}r.'"
+    AddLn s, "if (-not $HASASM) { $R['SCOPE'][0].Enabled = $false; $R['SCOPE'][1].Checked = $true }"
+    AddLn s, "Txt $p 'FOLDER' 'Klas{o}r' 'SolidWorks te a{c}{i}k bir belge varsa onun klas{o}r{u} otomatik gelir.' 'folder'"
+    AddLn s, "Chk $p 'SUBFOLDERS' 'Alt klas{o}rleri de tara' ''"
+    AddLn s, "Txt $p 'SKIPDIRS' 'Atlanacak klas{o}rler' 'Ad{i}nda bu kelimelerden biri ge{c}en alt klas{o}rler atlan{i}r. Noktal{i} virg{u}lle ay{i}r, {o}rnek: Eski;Yedek;Ar{s}iv.'"
+    AddLn s, "Sec $p 'Resim'"
+    AddLn s, "Txt $p 'TEMPLATE' 'Teknik resim {s}ablonu (.drwdot)' 'Antet ve sayfa boyutu bu {s}ablondan gelir. {I}lk seferde OtomatikTeknikResim makrosunun {s}ablonu {o}nerilir.' 'Teknik resim {s}ablonu (*.drwdot)|*.drwdot'"
+    AddLn s, "Txt $p 'SUFFIX' 'Dosya ad{i} eki' 'Resim montaj{i}n yan{i}na <montaj ad{i}><ek>.SLDDRW olarak kaydedilir. {O}rnek: Konveyor-Patlatma.SLDDRW' '' 200"
+    AddLn s, "Chk $p 'OVERWRITE' 'Var olan patlatma resminin {u}st{u}ne yaz' 'Kapal{i}ysa resmi zaten olan montajlar atlan{i}r.'"
+
+    ' --- Sekme 2: Gorunus ---
+    AddLn s, "$p = NewTab 'G{o}r{u}n{u}{s}'"
+    AddLn s, "Txt $p 'DSNAME' 'G{o}r{u}n{u}m durumu (display state)' '{I}zometrik g{o}r{u}n{u}{s} bu g{o}r{u}n{u}m durumunu kullan{i}r (OtomatikPatlatma bunu a{c}ar). Montajda yoksa varsay{i}lan durum kullan{i}l{i}r ve raporda yaz{i}l{i}r.' '' 260"
+    AddLn s, "Chk $p 'STAGES' 'Kademeli patlatma varsa her kademe ayr{i} sayfa' 'OtomatikPatlatma {c}ok bile{s}enli montaj{i} kademelere b{o}ler (<konfig> Patlatma-1, -2... konfig{u}rasyonlar{i}). A{c}{i}ksa her kademe kendi sayfas{i}na konur: o kademenin patlatmas{i}, g{o}r{u}n{u}m durumu, BOM u ve balonlar{i}. Kapal{i}ysa sadece aktif konfig{u}rasyon kullan{i}l{i}r.'"
+    AddLn s, "Radio $p 'NOEXPL' 'Montajda patlatma g{o}r{u}n{u}{s}{u} yoksa' @(@('skip', 'Montaj{i} atla'), @('plain', 'Patlatmas{i}z izometrik {c}{i}kar')) 'Patlatma g{o}r{u}n{u}{s}{u} OtomatikPatlatma makrosuyla ya da elle olu{s}turulur.'"
+    AddLn s, "Radio $p 'DISPMODE' 'G{o}r{u}n{u}{s} tarz{i}' @(@('shaded', 'G{o}lgeli + kenarlar'), @('hlr', 'Gizli {c}izgiler kald{i}r{i}lm{i}{s}'), @('keep', '{S}ablon ayar{i}')) ''"
+    AddLn s, "Txt $p 'VIEWPCT' 'G{o}r{u}n{u}{s}e ayr{i}lan geni{s}lik (y{u}zde)' 'BOM eklenirse sayfa geni{s}li{g}inin bu kadar{i} g{o}r{u}n{u}{s}e, kalan{i} BOM a ayr{i}l{i}r. {O}l{c}ek buna g{o}re se{c}ilir.' '' 120"
+
+    ' --- Sekme 3: BOM ---
+    AddLn s, "$p = NewTab 'BOM'"
+    AddLn s, "Chk $p 'BOM' 'Malzeme listesi (BOM) ekle' 'Montaj{i}n aktif konfig{u}rasyonu i{c}in malzeme listesi eklenir. Balon numaralar{i} BOM sat{i}r numaralar{i}yla ayn{i} olur.'"
+    AddLn s, "Radio $p 'BOMTYPE' 'BOM t{u}r{u}' @(@('2', 'Sadece {u}st seviye'), @('1', 'Sadece par{c}alar'), @('3', 'Girintili')) 'Sadece {u}st seviye: alt montaj tek sat{i}r. Sadece par{c}alar: t{u}m par{c}alar d{u}z liste, alt montaj sat{i}r{i} yok. Girintili: alt montaj ve i{c}indekiler.'"
+    AddLn s, "Txt $p 'BOMTPL' 'BOM tablo {s}ablonu (.sldbomtbt)' 'Bo{s} = SolidWorks {u}n standart BOM {s}ablonu (bom-standard). Kendi s{u}tunlar{i}n (Malzeme, Adet, TeminSekli vb.) i{c}in kendi {s}ablonunu se{c}.' 'BOM {s}ablonu (*.sldbomtbt)|*.sldbomtbt'"
+    AddLn s, "Radio $p 'BOMPOS' 'Konum' @(@('anchor', '{S}ablondaki BOM noktas{i}'), @('tr', 'Sa{g} {u}st k{o}{s}e'), @('tl', 'Sol {u}st k{o}{s}e')) '{S}ablonda BOM tutturma noktas{i} yoksa sa{g} {u}st k{o}{s}eye konur.'"
+
+    ' --- Sekme 4: Balonlar ---
+    AddLn s, "$p = NewTab 'Balonlar'"
+    AddLn s, "Chk $p 'BALLOON' 'Par{c}a numaras{i} balonlar{i} ekle' 'G{o}r{u}n{u}{s}teki her bile{s}ene otomatik balon konur (Auto Balloon).'"
+    AddLn s, "Radio $p 'BLAYOUT' 'Yerle{s}im' @(@('1', 'Kare'), @('2', 'Daire'), @('3', '{U}st'), @('4', 'Alt'), @('5', 'Sa{g}'), @('6', 'Sol')) 'Balonlar{i}n g{o}r{u}n{u}{s}{u}n etraf{i}na nas{i}l dizilece{g}i.'"
+    AddLn s, "Radio $p 'BSTYLE' 'Balon {s}ekli' @(@('1', 'Daire'), @('4', 'Kutu'), @('3', 'Alt{i}gen')) ''"
+    AddLn s, "Radio $p 'BSIZE' 'Balon boyu' @(@('2', '2 karakter'), @('3', '3 karakter'), @('0', 'En s{i}k{i}')) ''"
+    AddLn s, "Chk $p 'IGNOREMULT' 'Ayn{i} par{c}an{i}n kopyalar{i}na tek balon' 'Kapal{i}ysa ayn{i} par{c}an{i}n her kopyas{i}na ayr{i} balon konur.'"
+    AddLn s, "Chk $p 'MAGNET' 'Balonlar{i} manyetik {c}izgiye diz' 'Balonlar d{u}z bir {c}izgi {u}zerinde hizal{i} durur.'"
+
+    ' --- Sekme 5: Gelismis ---
+    AddLn s, "$p = NewTab 'Geli{s}mi{s}'"
+    AddLn s, "Sec $p 'Sayfa bo{s}luklar{i} (mm)'"
+    AddLn s, "Desc $p 'G{o}r{u}n{u}{s} ve BOM bu bo{s}luklar{i}n i{c}ine yerle{s}tirilir. Antet y{u}ksekli{g}i sayfan{i}n alt{i}ndan ayr{i}l{i}r.'"
+    AddLn s, "Txt $p 'MRG_L' 'Sol' '' '' 120"
+    AddLn s, "Txt $p 'MRG_R' 'Sa{g}' '' '' 120"
+    AddLn s, "Txt $p 'MRG_T' '{U}st' '' '' 120"
+    AddLn s, "Txt $p 'MRG_B' 'Alt' '' '' 120"
+    AddLn s, "Txt $p 'TBH' 'Antet y{u}ksekli{g}i' '' '' 120"
+    AddLn s, "Sec $p 'Di{g}er'"
+    AddLn s, "Chk $p 'KEEPOPEN' 'Resmi a{c}{i}k b{i}rak (tek montajda)' 'A{c}{i}k montaj i{c}in olu{s}turulan resim kontrol i{c}in a{c}{i}k kal{i}r.'"
+    AddLn s, "Chk $p 'REPORT' 'Rapor dosyas{i} olu{s}tur' 'Klas{o}re PatlatmaResmi_rapor.txt yaz{i}l{i}r.'"
+
+    ' --- Dugmeler ---
+    AddLn s, "foreach ($rb in $R['SCOPE']) { $rb.Add_CheckedChanged({ Sync }) }"
+    AddLn s, "foreach ($k in 'SUBFOLDERS', 'BOM', 'BALLOON') { $C[$k].Add_CheckedChanged({ Sync }) }"
+    AddLn s, "$bOk.Add_Click({"
+    AddLn s, "  if ((GetVal 'SCOPE') -eq 'folder') { $fo = GetVal 'FOLDER'; if (-not $fo -or -not (Test-Path -LiteralPath $fo -PathType Container)) { $tabs.SelectedIndex = 0; Warn 'Klas{o}r bulunamad{i}. Genel sekmesinden ge{c}erli bir klas{o}r se{c}.'; return } } elseif (-not $HASASM) { $tabs.SelectedIndex = 0; Warn 'SolidWorks te a{c}{i}k bir montaj yok. Klas{o}r se{c}.'; return }"
+    AddLn s, "  $tp = GetVal 'TEMPLATE'; if (-not $tp -or -not $tp.ToLower().EndsWith('.drwdot') -or -not (Test-Path -LiteralPath $tp -PathType Leaf)) { $tabs.SelectedIndex = 0; Warn 'Teknik resim {s}ablonu (.drwdot) bulunamad{i}.'; return }"
+    AddLn s, "  $tp = GetVal 'BOMTPL'; if ((GetVal 'BOM') -eq '1' -and $tp -and -not (Test-Path -LiteralPath $tp -PathType Leaf)) { $tabs.SelectedIndex = 2; Warn 'BOM {s}ablonu bulunamad{i}. Bo{s} b{i}rak{i}rsan standart {s}ablon kullan{i}l{i}r.'; return }"
+    AddLn s, "  $n = Num 'VIEWPCT'; if ($null -eq $n -or $n -lt 30 -or $n -gt 100) { $tabs.SelectedIndex = 1; Warn 'G{o}r{u}n{u}{s} geni{s}li{g}i 30 ile 100 aras{i}nda olmal{i}.'; return }"
+    AddLn s, "  foreach ($k in 'MRG_L', 'MRG_R', 'MRG_T', 'MRG_B', 'TBH') { $n = Num $k; if ($null -eq $n -or $n -lt 0) { $tabs.SelectedIndex = 4; $C[$k].Focus(); Warn 'Say{i} girilmeli (0 ya da daha b{u}y{u}k).'; return } }"
+    AddLn s, "  Done"
+    AddLn s, "})"
+    PsTail s
+
+    ShowSettings = RunPs(s, ps, res)
+    Exit Function
+Fail:
+    ShowSettings = -1
+End Function
+
+' Pencere acilamazsa soru kutulari
+Function OldPrompts() As Boolean
+    Dim ans As VbMsgBoxResult, f As String, t As String
+    OldPrompts = False
+    t = AppText(TR("Teknik resim {s}ablonu (.drwdot) yolu:"), MACRO_TITLE, opt("TEMPLATE"), "TEMPLATE")
+    t = Trim(Replace(t, Chr(34), ""))
+    If t = "" Then Exit Function
+    opt("TEMPLATE") = t
+    If hasAsm Then
+        ans = AppMsg(TR("A{c}{i}k montaj{i}n patlatma resmi {c}{i}kar{i}ls{i}n m{i}?") & vbCrLf & vbCrLf & _
+                     TR("Evet  = A{c}{i}k montaj") & vbCrLf & _
+                     TR("Hay{i}r = Klas{o}r se{c}"), vbYesNoCancel, MACRO_TITLE)
+        If ans = vbCancel Then Exit Function
+        If ans = vbYes Then
+            opt("SCOPE") = "active"
+            OldPrompts = True
+            Exit Function
+        End If
+    End If
+    f = AppText(TR("Klas{o}r yolu (alt klas{o}rler dahil):"), MACRO_TITLE, opt("FOLDER"), "FOLDER")
+    f = Trim(Replace(f, Chr(34), ""))
+    If f = "" Then Exit Function
+    opt("FOLDER") = f
+    opt("SCOPE") = "folder"
+    OldPrompts = True
+End Function
+
+' ================= ISLEM =================
+Sub ProcessFolder(fld As Object)
+    Dim f As Object, sf As Object
+    For Each f In fld.Files
+        If LCase(fso.GetExtensionName(f.Name)) = "sldasm" And Left(f.Name, 2) <> "~$" Then DoOne f.Path
+    Next
+    If OptOn("SUBFOLDERS") Then
+        For Each sf In fld.SubFolders
+            If Not SkipFolder(sf.Name) Then ProcessFolder sf
+        Next
+    End If
+End Sub
+
+Sub DoOne(path As String)
+    logText = logText & fso.GetFileName(path) & "  ->  " & MakeDrawing(path) & vbCrLf
+End Sub
+
+Function MakeDrawing(modelPath As String) As String
+    Dim res As String, drwPath As String
+    drwPath = fso.BuildPath(fso.GetParentFolderName(modelPath), fso.GetBaseName(modelPath) & OptTxt("SUFFIX") & ".SLDDRW")
+    If fso.FileExists(drwPath) And Not OptOn("OVERWRITE") Then
+        cntExist = cntExist + 1
+        MakeDrawing = TR("atland{i}, patlatma resmi zaten var")
+        Exit Function
+    End If
+
+    Dim wasOpen As Boolean, model As Object, drw As Object, errs As Long, warns As Long
+    wasOpen = Not (swApp.GetOpenDocumentByName(modelPath) Is Nothing)
+    On Error GoTo Failed
+    Set model = swApp.OpenDoc6(modelPath, swDocASSEMBLY, swOpenDocOptions_Silent, "", errs, warns)
+    If model Is Nothing Then
+        res = TR("a{c}{i}lamad{i}")
+        cntFail = cntFail + 1
+        GoTo Cleanup
+    End If
+
+    ' --- Patlatma ve gorunum durumu var mi ---
+    Dim cfg As Object, cfgName As String, nExpl As Long, dsName As String, hasDS As Boolean, note As String
+    Set cfg = model.ConfigurationManager.ActiveConfiguration
+    cfgName = cfg.Name
+    nExpl = model.GetExplodedViewCount2(cfgName)
+    Dim stBase As String, nSt As Long
+    nSt = 0
+    If OptOn("STAGES") Then nSt = FindStages(model, cfgName, OptName("DSNAME"), stBase)
+    If nExpl = 0 And nSt = 0 And opt("NOEXPL") <> "plain" Then
+        cntNoExpl = cntNoExpl + 1
+        res = TR("atland{i}, patlatma g{o}r{u}n{u}{s}{u} yok ({o}nce OtomatikPatlatma)")
+        GoTo Cleanup
+    End If
+    dsName = OptName("DSNAME")
+    hasDS = InList(cfg.GetDisplayStates, dsName)
+
+    ' --- Yeni resim, kendi sablonundan ---
+    Set drw = swApp.NewDocument(OptTxt("TEMPLATE"), 0, 0, 0)
+    If drw Is Nothing Then
+        res = TR("{s}ablondan resim a{c}{i}lamad{i}")
+        cntFail = cntFail + 1
+        GoTo Cleanup
+    End If
+    ' --- Sayfa(lar) ---
+    Dim sheet As Object, num As Double, den As Double, scl As String
+    Set sheet = drw.GetCurrentSheet
+    If nSt = 0 Then
+        If Not PlaceSheet(drw, sheet, model, modelPath, cfgName, dsName, hasDS, nExpl > 0, num, den, note) Then
+            res = TR("izometrik g{o}r{u}n{u}{s} olu{s}turulamad{i}")
+            cntFail = cntFail + 1
+            GoTo Cleanup
+        End If
+        scl = ScaleText(num, den)
+    Else
+        ' her kademe ayri sayfa, ilk sayfanin boyutu ve sayfa formatiyla
+        Dim p0 As Variant, fmt As String, st As Long, sCfg As String, sDS As String, sNote As String, okSh As Boolean, nPl As Long
+        p0 = sheet.GetProperties2
+        fmt = sheet.GetTemplateName
+        For st = 1 To nSt
+            sCfg = stBase & "-" & st
+            sDS = Mid(stBase, Len(cfgName) + 2) & "-" & st
+            okSh = True
+            On Error Resume Next
+            If st = 1 Then
+                sheet.SetName TR("Kademe 1")
+            Else
+                okSh = drw.NewSheet3(TR("Kademe ") & st, p0(0), p0(1), p0(2), p0(3), (p0(4) <> 0), fmt, p0(5), p0(6), "")
+                If okSh Then
+                    drw.ActivateSheet TR("Kademe ") & st
+                    Set sheet = drw.GetCurrentSheet
+                End If
+            End If
+            model.ShowConfiguration2 sCfg
+            On Error GoTo Failed
+            If Not okSh Then
+                note = note & TR(", sayfa eklenemedi: kademe ") & st
+                Exit For
+            End If
+            sNote = ""
+            If PlaceSheet(drw, sheet, model, modelPath, sCfg, sDS, InList(model.GetConfigurationByName(sCfg).GetDisplayStates, sDS), _
+                          model.GetExplodedViewCount2(sCfg) > 0, num, den, sNote) Then
+                nPl = nPl + 1
+                scl = scl & IIf(scl = "", "", " / ") & ScaleText(num, den)
+                note = note & " [" & st & "]" & sNote
+            Else
+                note = note & " [" & st & TR("] g{o}r{u}n{u}{s} olu{s}turulamad{i}")
+            End If
+        Next
+        model.ShowConfiguration2 cfgName
+        On Error Resume Next
+        drw.ActivateSheet TR("Kademe 1")
+        On Error GoTo Failed
+        If nPl = 0 Then
+            res = TR("kademe g{o}r{u}n{u}{s}leri olu{s}turulamad{i}") & note
+            cntFail = cntFail + 1
+            GoTo Cleanup
+        End If
+        note = ", " & nPl & "/" & nSt & TR(" kademe sayfas{i}") & note
+        nExpl = 1
+        hasDS = True
+    End If
+    drw.ClearSelection2 True
+    drw.ForceRebuild3 False
+    drw.ViewZoomtofit2
+
+    ' --- Kaydet ---
+    If Not drw.Extension.SaveAs(drwPath, swSaveAsCurrentVersion, swSaveAsOptions_Silent, Nothing, errs, warns) Then
+        res = TR("resim kaydedilemedi (hata ") & errs & ")"
+        cntFail = cntFail + 1
+        GoTo Cleanup
+    End If
+    cntOk = cntOk + 1
+    If nExpl = 0 Then note = note & TR(", patlatmas{i}z")
+    If Not hasDS Then note = note & TR(", g{o}r{u}n{u}m durumu yok: ") & dsName
+    res = "OK " & scl & note
+
+Cleanup:
+    On Error Resume Next
+    If nSt > 0 And Not model Is Nothing Then model.ShowConfiguration2 cfgName
+    If Not keepOpen Then
+        If Not drw Is Nothing Then
+            If drw.GetPathName <> "" Then swApp.CloseDoc drw.GetPathName Else swApp.CloseDoc drw.GetTitle
+        End If
+        If Not wasOpen And Not model Is Nothing Then swApp.CloseDoc model.GetTitle
+    End If
+    MakeDrawing = res
+    Exit Function
+
+Failed:
+    res = TR("hata: ") & Err.Description
+    cntFail = cntFail + 1
+    Resume Cleanup
+End Function
+
+' Bir sayfaya izometrik patlatma gorunusu + BOM + balonlar. Donus False = gorunus olusturulamadi.
+Function PlaceSheet(drw As Object, sheet As Object, model As Object, modelPath As String, refCfg As String, dsN As String, _
+                    hasDS As Boolean, expl As Boolean, num As Double, den As Double, note As String) As Boolean
+    Dim p As Variant, sheetW As Double, sheetH As Double
+    PlaceSheet = False
+    p = sheet.GetProperties2
+    sheetW = p(5)
+    sheetH = p(6)
+
+    ' --- Alanlar: gorunus (BOM varsa bir yanda), antet altta ---
+    Dim mL As Double, mR As Double, mT As Double, mB As Double, tbH As Double, pad As Double
+    Dim ux0 As Double, uy0 As Double, uW As Double, uH As Double, vx0 As Double, vW As Double, cx As Double, cy As Double
+    mL = OptNum("MRG_L") / 1000
+    mR = OptNum("MRG_R") / 1000
+    mT = OptNum("MRG_T") / 1000
+    mB = OptNum("MRG_B") / 1000
+    tbH = OptNum("TBH") / 1000
+    pad = EDGE_PAD_MM / 1000
+    ux0 = mL
+    uy0 = mB + tbH
+    uW = Max2(sheetW - mL - mR, 0.05)
+    uH = Max2(sheetH - mT - mB - tbH, 0.05)
+    vx0 = ux0
+    vW = uW
+    If OptOn("BOM") Then
+        vW = uW * Min2(Max2(OptNum("VIEWPCT"), 30), 100) / 100
+        If opt("BOMPOS") = "tl" Then vx0 = ux0 + uW - vW
+    End If
+    cx = vx0 + vW / 2
+    cy = uy0 + uH / 2
+
+    ' --- Izometrik patlatma gorunusu ---
+    Dim v As Object
+    Set v = CreateModelView(drw, modelPath, "*Isometric", model.GetModelViewNames, 6, cx, cy)
+    If v Is Nothing Then Exit Function
+    On Error Resume Next
+    If v.ReferencedConfiguration <> refCfg Then v.ReferencedConfiguration = refCfg
+    If hasDS Then v.DisplayState = dsN
+    If expl Then v.ShowExploded True
+    Select Case opt("DISPMODE")
+        Case "shaded": v.SetDisplayMode4 False, 7, False, True, False
+        Case "hlr": v.SetDisplayMode4 False, 2, False, False, False
+    End Select
+    On Error GoTo 0
+    drw.ForceRebuild3 False
+
+    ' --- Olcek: patlatilmis gorunusun gercek boyu (outline) ile ---
+    Dim o As Variant, sc As Double, mw As Double, mh As Double
+    o = v.GetOutline
+    sc = v.ScaleDecimal
+    If sc <= 0 Then sc = 1
+    mw = Max2((o(2) - o(0)) / sc, 0.001)
+    mh = Max2((o(3) - o(1)) / sc, 0.001)
+    PickScale Min2((vW - 2 * pad) / mw, (uH - 2 * pad) / mh), num, den
+    SetSheetScale sheet, sheet.GetProperties2, num, den
+    v.UseSheetScale = 1
+    drw.ForceRebuild3 False
+    CenterView v, cx, cy
+
+    ' --- BOM ---
+    If OptOn("BOM") Then
+        If InsertBom(v, refCfg, sheetW, sheetH, mL, mR, mT) Is Nothing Then
+            note = note & TR(", BOM eklenemedi")
+            cntNoBom = cntNoBom + 1
+        End If
+    End If
+
+    ' --- Balonlar ---
+    Dim nb As Long
+    If OptOn("BALLOON") Then
+        nb = AddBalloons(drw, v)
+        If nb > 0 Then
+            note = note & ", " & nb & " balon"
+        Else
+            note = note & ", balon eklenemedi"
+            cntNoBal = cntNoBal + 1
+        End If
+    End If
+    PlaceSheet = True
+End Function
+
+' OtomatikPatlatma kademeleri: "<konfig> <DSNAME>-1", "-2"... (yeniden eklenmisse "<konfig> <DSNAME> 2-1"...).
+' En son eklenen takim secilir. Donus: kademe sayisi, base = ortak ad.
+Function FindStages(model As Object, cfgName As String, dsName As String, base As String) As Long
+    Dim m As Long, b As String, n As Long
+    FindStages = 0
+    For m = 1 To 50
+        If m = 1 Then b = cfgName & " " & dsName Else b = cfgName & " " & dsName & " " & m
+        If model.GetConfigurationByName(b & "-1") Is Nothing Then
+            If m > 1 Then Exit For
+        Else
+            n = 0
+            Do While Not (model.GetConfigurationByName(b & "-" & (n + 1)) Is Nothing)
+                n = n + 1
+                If n > 999 Then Exit Do
+            Loop
+            FindStages = n
+            base = b
+        End If
+    Next
+End Function
+
+' BOM: once secilen sablon, sonra SolidWorks standart sablonu; once sablon noktasi, sonra kose
+Function InsertBom(v As Object, cfgName As String, sheetW As Double, sheetH As Double, _
+                   mL As Double, mR As Double, mT As Double) As Object
+    Dim exeDir As String, bomType As Long, anch As Long, x As Double, y As Double
+    Dim cands(3) As String, i As Long, pass As Long, t As Object, useIt As Boolean
+    Set InsertBom = Nothing
+    On Error Resume Next
+    exeDir = swApp.GetExecutablePath
+    On Error GoTo 0
+    bomType = CLng(Val(opt("BOMTYPE")))
+    If bomType < 1 Or bomType > 3 Then bomType = 2
+    If opt("BOMPOS") = "tl" Then
+        anch = 1
+        x = mL
+    Else
+        anch = 2
+        x = sheetW - mR
+    End If
+    y = sheetH - mT
+    cands(0) = OptTxt("BOMTPL")
+    If exeDir <> "" Then
+        cands(1) = fso.BuildPath(exeDir, "lang\english\bom-standard.sldbomtbt")
+        cands(2) = fso.BuildPath(exeDir, "lang\turkish\bom-standard.sldbomtbt")
+    End If
+    cands(3) = ""
+    For pass = 0 To 1
+        If pass = 1 Or opt("BOMPOS") = "anchor" Then
+            For i = 0 To 3
+                If i = 3 Then
+                    useIt = True
+                ElseIf cands(i) <> "" Then
+                    useIt = fso.FileExists(cands(i))
+                Else
+                    useIt = False
+                End If
+                If useIt Then
+                    Set t = Nothing
+                    On Error Resume Next
+                    Set t = v.InsertBomTable5(pass = 0, x, y, anch, bomType, cfgName, cands(i), False, 1, False, False)
+                    On Error GoTo 0
+                    If Not t Is Nothing Then
+                        Set InsertBom = t
+                        Exit Function
+                    End If
+                End If
+            Next
+        End If
+    Next
+End Function
+
+' Otomatik balon. Donus: balon sayisi
+Function AddBalloons(drw As Object, v As Object) As Long
+    Dim ab As Object, notes As Variant, tryNo As Long
+    AddBalloons = 0
+    On Error GoTo Fail
+    For tryNo = 0 To 1
+        drw.ActivateView v.Name
+        drw.ClearSelection2 True
+        drw.Extension.SelectByID2 v.Name, "DRAWINGVIEW", 0, 0, 0, False, 0, Nothing, 0
+        Set ab = drw.CreateAutoBalloonOptions
+        ab.Layout = CLng(Val(opt("BLAYOUT")))
+        ab.ReverseDirection = False
+        ab.IgnoreMultiple = OptOn("IGNOREMULT")
+        ab.InsertMagneticLine = OptOn("MAGNET")
+        ab.LeaderAttachmentToFaces = True
+        ab.Style = CLng(Val(opt("BSTYLE")))
+        ab.Size = CLng(Val(opt("BSIZE")))
+        ab.UpperTextContent = 1
+        ab.ItemNumberStart = 1
+        ab.ItemNumberIncrement = 1
+        ab.EditBalloons = False
+        If tryNo = 1 Then ab.Layername = "-None-"
+        notes = Empty
+        notes = drw.AutoBalloon5(ab)
+        If IsArray(notes) Then
+            AddBalloons = UBound(notes) - LBound(notes) + 1
+            Exit Function
+        End If
+    Next
+    Exit Function
+Fail:
+    AddBalloons = 0
+End Function
+
+' Gorunusu (patlatilmis haliyle) alanin ortasina tasir
+Sub CenterView(v As Object, cx As Double, cy As Double)
+    Dim o As Variant, p As Variant, np(1) As Double
+    On Error Resume Next
+    o = v.GetOutline
+    p = v.Position
+    If Not IsArray(o) Or Not IsArray(p) Then Exit Sub
+    np(0) = p(0) + cx - (o(0) + o(2)) / 2
+    np(1) = p(1) + cy - (o(1) + o(3)) / 2
+    v.Position = np
+End Sub
+
+' Model gorunusu: once standart ad (*Isometric), olmazsa yerel addan (dil farki)
+Function CreateModelView(drw As Object, modelPath As String, viewName As String, vn As Variant, _
+                         idx As Long, x As Double, y As Double) As Object
+    Dim v As Object
+    Set v = drw.CreateDrawViewFromModelView3(modelPath, viewName, x, y, 0)
+    If v Is Nothing And IsArray(vn) Then
+        If UBound(vn) >= idx Then Set v = drw.CreateDrawViewFromModelView3(modelPath, vn(idx), x, y, 0)
+    End If
+    Set CreateModelView = v
+End Function
+
+Sub SetSheetScale(sheet As Object, p As Variant, num As Double, den As Double)
+    Dim sameProp As Boolean
+    sameProp = False
+    If UBound(p) >= 7 Then sameProp = (p(7) <> 0)
+    sheet.SetProperties2 CLng(p(0)), CLng(p(1)), num, den, (p(4) <> 0), p(5), p(6), sameProp
+End Sub
+
+' ISO 5455 olcekleri: sigan en buyuk olcek secilir
+Sub PickScale(sMax As Double, num As Double, den As Double)
+    Dim nums As Variant, dens As Variant, i As Long
+    nums = Array(50, 20, 10, 5, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+    dens = Array(1, 1, 1, 1, 1, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000)
+    For i = 0 To UBound(nums)
+        If nums(i) / dens(i) <= sMax * 1.000001 Then
+            num = nums(i)
+            den = dens(i)
+            Exit Sub
+        End If
+    Next
+    num = 1
+    den = 1000
+End Sub
+
+Function ScaleText(num As Double, den As Double) As String
+    ScaleText = CStr(num) & ":" & CStr(den)
+End Function
+
+Sub ShowSummary(folder As String)
+    Dim s As String, rp As String
+    s = cntOk & TR(" patlatma resmi olu{s}turuldu") & vbCrLf
+    s = s & cntExist & TR(" montaj{i}n resmi zaten vard{i}") & vbCrLf
+    s = s & cntNoExpl & TR(" montajda patlatma yok, atland{i} ({o}nce OtomatikPatlatma)") & vbCrLf
+    If cntNoBom > 0 Then s = s & cntNoBom & TR(" resimde BOM eklenemedi") & vbCrLf
+    If cntNoBal > 0 Then s = s & cntNoBal & TR(" resimde balon eklenemedi") & vbCrLf
+    s = s & cntFail & " hata" & vbCrLf
+    If OptOn("REPORT") And logText <> "" Then
+        rp = WriteReport(folder, "PatlatmaResmi_rapor.txt", logText)
+        If rp <> "" Then s = s & vbCrLf & TR("Tam liste: ") & rp & vbCrLf
+    End If
+    If logText = "" Then
+        s = s & vbCrLf & TR("Montaj bulunamad{i}.")
+    ElseIf Len(logText) < 900 Then
+        s = s & vbCrLf & logText
+    End If
+    AppMsg s, vbInformation, MACRO_TITLE
+    AppDone "ok", rp
+End Sub
+
+' ================= ORTAK: AYARLAR =================
+Sub LoadOpt()
+    Dim k As Variant, v As String
+    Set opt = CreateObject("Scripting.Dictionary")
+    opt.CompareMode = 1
+    For Each k In defs.Keys
+        v = GetSetting(REG_APP, REG_SEC, CStr(k), Chr(1))
+        If v = Chr(1) Then v = defs(k) Else v = DecTxt(v)
+        opt(CStr(k)) = v
+    Next
+End Sub
+
+Sub SaveSettings()
+    Dim k As Variant
+    For Each k In defs.Keys
+        SaveSetting REG_APP, REG_SEC, CStr(k), EncTxt(opt(CStr(k)))
+    Next
+End Sub
+
+Function OptOn(key As String) As Boolean
+    OptOn = (opt(key) = "1")
+End Function
+
+Function OptTxt(key As String) As String
+    OptTxt = Trim(opt(key))
+End Function
+
+' Bos birakilan ad yerine fabrika degeri
+Function OptName(key As String) As String
+    OptName = Trim(opt(key))
+    If OptName = "" Then OptName = defs(key)
+End Function
+
+' Sayi ayari (virgul de kabul edilir); bossa fabrika degeri
+Function OptNum(key As String) As Double
+    Dim t As String
+    t = Replace(Trim(opt(key)), ",", ".")
+    If t = "" Then t = Replace(defs(key), ",", ".")
+    OptNum = Val(t)
+End Function
+
+' Kayit defterine Turkce harfleri bozmadan yazmak icin: g -> &#287;
+Function EncTxt(ByVal s As String) As String
+    Dim i As Long, c As String, n As Long, r As String
+    For i = 1 To Len(s)
+        c = Mid(s, i, 1)
+        n = AscW(c) And &HFFFF&
+        If n > 126 Or c = "&" Then r = r & "&#" & n & ";" Else r = r & c
+    Next
+    EncTxt = r
+End Function
+
+Function DecTxt(ByVal s As String) As String
+    Dim p As Long, q As Long, r As String, num As String
+    p = InStr(s, "&#")
+    Do While p > 0
+        q = InStr(p, s, ";")
+        If q = 0 Then Exit Do
+        num = Mid(s, p + 2, q - p - 2)
+        If num <> "" And num Like String(Len(num), "#") And Len(num) <= 5 Then
+            r = r & Left(s, p - 1) & ChrW(CLng(num))
+            s = Mid(s, q + 1)
+        Else
+            r = r & Left(s, p + 1)
+            s = Mid(s, p + 2)
+        End If
+        p = InStr(s, "&#")
+    Loop
+    DecTxt = r & s
+End Function
+
+' Turkce harf kodlari: {g}=g yumusak, {i}=noktasiz i, {I}=noktali I, {s}=s cedilla, {c}, {o}, {u}
+' (makro dosyasi duz ASCII kalsin diye)
+Function TR(ByVal s As String) As String
+    s = Replace(s, "{g}", ChrW(287)): s = Replace(s, "{G}", ChrW(286))
+    s = Replace(s, "{i}", ChrW(305)): s = Replace(s, "{I}", ChrW(304))
+    s = Replace(s, "{s}", ChrW(351)): s = Replace(s, "{S}", ChrW(350))
+    s = Replace(s, "{c}", ChrW(231)): s = Replace(s, "{C}", ChrW(199))
+    s = Replace(s, "{o}", ChrW(246)): s = Replace(s, "{O}", ChrW(214))
+    s = Replace(s, "{u}", ChrW(252)): s = Replace(s, "{U}", ChrW(220))
+    s = Replace(s, "{>}", ChrW(8594))
+    TR = s
+End Function
+
+' ================= ORTAK: AYAR PENCERESI (PowerShell / Windows Forms) =================
+' Baslik, yardimci fonksiyonlar, form, alt bar ve sekme olusturucu
+Sub PsHead(s As String, res As String, subtitle As String)
+    Dim k As Variant
+    AddLn s, "$ErrorActionPreference = 'Stop'"
+    AddRaw s, "$out = " & PsQ(res)
+    AddRaw s, "$T = " & PsQ(MACRO_TITLE)
+    AddLn s, "trap { [IO.File]::WriteAllText($out, ('ERR=' + $_.Exception.Message + ' (satir ' + $_.InvocationInfo.ScriptLineNumber + ')'), [Text.Encoding]::Unicode); exit 1 }"
+    AddLn s, "Add-Type -AssemblyName System.Windows.Forms"
+    AddLn s, "Add-Type -AssemblyName System.Drawing"
+    AddLn s, "[System.Windows.Forms.Application]::EnableVisualStyles()"
+    AddLn s, "$S = @{}; $D = @{}; $C = @{}; $R = @{}"
+    For Each k In defs.Keys
+        AddRaw s, "$S['" & k & "'] = " & PsQ(opt(CStr(k)))
+        AddRaw s, "$D['" & k & "'] = " & PsQ(defs(k))
+    Next
+    AddLn s, "$blue = [System.Drawing.Color]::FromArgb(31, 78, 121)"
+    AddLn s, "$gray = [System.Drawing.Color]::FromArgb(100, 100, 100)"
+    AddLn s, "$light = [System.Drawing.Color]::FromArgb(242, 245, 249)"
+    AddLn s, "$fN = New-Object System.Drawing.Font('Segoe UI', 9.5)"
+    AddLn s, "$fB = New-Object System.Drawing.Font('Segoe UI Semibold', 9.5)"
+    AddLn s, "$fD = New-Object System.Drawing.Font('Segoe UI', 8.75)"
+    AddLn s, "$fH = New-Object System.Drawing.Font('Segoe UI Semibold', 11)"
+    AddLn s, "function Pad($l, $t, $r, $b) { New-Object System.Windows.Forms.Padding($l, $t, $r, $b) }"
+    AddLn s, "function Sec($fl, $t) { $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.ForeColor = $blue; $l.Font = $fH; $l.Margin = (Pad 0 12 0 4); $fl.Controls.Add($l) }"
+    AddLn s, "function Desc($fl, $t) { $l = New-Object System.Windows.Forms.Label; $l.Text = ($t -replace '\|', [Environment]::NewLine); $l.AutoSize = $true; $l.MaximumSize = New-Object System.Drawing.Size(700, 0); $l.ForeColor = $gray; $l.Font = $fD; $l.Margin = (Pad 22 0 0 8); $fl.Controls.Add($l) }"
+    AddLn s, "function Chk($fl, $k, $t, $d) { $cb = New-Object System.Windows.Forms.CheckBox; $cb.Text = $t; $cb.AutoSize = $true; $cb.Font = $fB; $cb.Checked = ($S[$k] -eq '1'); $cb.Margin = (Pad 0 4 0 0); $fl.Controls.Add($cb); $C[$k] = $cb; if ($d) { Desc $fl $d } }"
+    AddLn s, "function Txt($fl, $k, $t, $d, $mode, $w) { if (-not $w) { $w = 590 }; $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.Font = $fB; $l.Margin = (Pad 0 6 0 2); $fl.Controls.Add($l); $row = New-Object System.Windows.Forms.FlowLayoutPanel; $row.AutoSize = $true; $row.WrapContents = $false; $row.Margin = (Pad 0 0 0 2); $tb = New-Object System.Windows.Forms.TextBox; $tb.Text = $S[$k]; $tb.Width = $w; $tb.Margin = (Pad 2 2 6 2); $row.Controls.Add($tb); if ($mode) { $b = New-Object System.Windows.Forms.Button; $b.Text = 'G{o}zat...'; $b.Width = 92; $b.Height = 26; $b.Tag = @{ tb = $tb; mode = $mode }; $b.Add_Click({ Browse $this.Tag.tb $this.Tag.mode }); $row.Controls.Add($b) }; $fl.Controls.Add($row); $C[$k] = $tb; if ($d) { Desc $fl $d } }"
+    AddLn s, "function Radio($fl, $k, $t, $opts, $d) { $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.Font = $fB; $l.Margin = (Pad 0 8 0 2); $fl.Controls.Add($l); $row = New-Object System.Windows.Forms.FlowLayoutPanel; $row.AutoSize = $true; $row.WrapContents = $false; $R[$k] = @(); foreach ($o in $opts) { $rb = New-Object System.Windows.Forms.RadioButton; $rb.Text = $o[1]; $rb.Tag = $o[0]; $rb.AutoSize = $true; $rb.Margin = (Pad 6 2 18 0); $rb.Checked = ($S[$k] -eq $o[0]); $row.Controls.Add($rb); $R[$k] += $rb }; if (-not ($R[$k] | Where-Object { $_.Checked })) { $R[$k][0].Checked = $true }; $fl.Controls.Add($row); if ($d) { Desc $fl $d } }"
+    AddLn s, "function Browse($tb, $mode) { if ($mode -eq 'folder') { $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Klas{o}r se{c}'; if ($tb.Text -and (Test-Path -LiteralPath $tb.Text)) { $d.SelectedPath = $tb.Text }; if ($d.ShowDialog($f) -eq 'OK') { $tb.Text = $d.SelectedPath } } else { $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = $mode; $p = $tb.Text.Trim([char]34); if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { $d.InitialDirectory = (Split-Path -Parent $p) } elseif ($C.ContainsKey('FOLDER') -and $C['FOLDER'].Text -and (Test-Path -LiteralPath $C['FOLDER'].Text)) { $d.InitialDirectory = $C['FOLDER'].Text }; if ($d.ShowDialog($f) -eq 'OK') { $tb.Text = $d.FileName } } }"
+    AddLn s, "function GetVal($k) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { if ($rb.Checked) { return [string]$rb.Tag } }; return '' }; $cb = $C[$k]; if ($null -eq $cb) { return [string]$S[$k] }; if ($cb -is [System.Windows.Forms.CheckBox]) { return [string][int]$cb.Checked }; return $cb.Text.Trim().Trim([char]34) }"
+    AddLn s, "function SetVal($k, $v) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { $rb.Checked = ([string]$rb.Tag -eq $v) }; return }; $cb = $C[$k]; if ($null -eq $cb) { return }; if ($cb -is [System.Windows.Forms.CheckBox]) { $cb.Checked = ($v -eq '1') } else { $cb.Text = $v } }"
+    AddLn s, "function En($k, $on) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { $rb.Enabled = $on }; return }; $cb = $C[$k]; if ($null -eq $cb) { return }; if ($cb -is [System.Windows.Forms.TextBox]) { $cb.Parent.Enabled = $on } else { $cb.Enabled = $on } }"
+    AddLn s, "function Num($k) { $t = (GetVal $k) -replace ',', '.'; $n = 0.0; if ([double]::TryParse($t, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return $n }; return $null }"
+    AddLn s, "function Warn($m) { [void][System.Windows.Forms.MessageBox]::Show($f, $m, $T, 'OK', 'Warning') }"
+    AddLn s, "function Done { $l = @('OK=1'); foreach ($k in @($S.Keys)) { $l += ($k + '=' + (GetVal $k)) }; [IO.File]::WriteAllText($out, ($l -join [Environment]::NewLine), [Text.Encoding]::Unicode); $f.Close() }"
+
+    ' --- Form, baslik, alt bar ---
+    AddLn s, "$f = New-Object System.Windows.Forms.Form"
+    AddLn s, "$f.Text = $T + ' - Ayarlar'"
+    AddLn s, "$f.ClientSize = New-Object System.Drawing.Size(800, 640)"
+    AddLn s, "$f.MinimumSize = New-Object System.Drawing.Size(720, 520)"
+    AddLn s, "$f.StartPosition = 'CenterScreen'"
+    AddLn s, "$f.TopMost = $true"
+    AddLn s, "$f.BackColor = [System.Drawing.Color]::White"
+    AddLn s, "$f.Font = $fN"
+    AddLn s, "$hd = New-Object System.Windows.Forms.Panel; $hd.Dock = 'Top'; $hd.Height = 74; $hd.BackColor = $blue"
+    AddLn s, "$h1 = New-Object System.Windows.Forms.Label; $h1.Text = $T; $h1.ForeColor = [System.Drawing.Color]::White; $h1.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 16); $h1.AutoSize = $true; $h1.Location = New-Object System.Drawing.Point(18, 8); $hd.Controls.Add($h1)"
+    AddLn s, "$h2 = New-Object System.Windows.Forms.Label; $h2.Text = " & PsQ(subtitle) & "; $h2.ForeColor = [System.Drawing.Color]::FromArgb(214, 228, 242); $h2.AutoSize = $true; $h2.Location = New-Object System.Drawing.Point(21, 46); $hd.Controls.Add($h2)"
+    AddLn s, "$ft = New-Object System.Windows.Forms.Panel; $ft.Size = New-Object System.Drawing.Size($f.ClientSize.Width, 60); $ft.Dock = 'Bottom'; $ft.BackColor = $light"
+    AddLn s, "$bDef = New-Object System.Windows.Forms.Button; $bDef.Text = 'Varsay{i}lanlar'; $bDef.Size = New-Object System.Drawing.Size(130, 34); $bDef.Location = New-Object System.Drawing.Point(16, 13); $ft.Controls.Add($bDef)"
+    AddLn s, "$bNo = New-Object System.Windows.Forms.Button; $bNo.Text = '{I}ptal'; $bNo.Size = New-Object System.Drawing.Size(110, 34); $bNo.Location = New-Object System.Drawing.Point(($f.ClientSize.Width - 256), 13); $bNo.Anchor = 'Top, Right'; $ft.Controls.Add($bNo)"
+    AddLn s, "$bOk = New-Object System.Windows.Forms.Button; $bOk.Text = 'Ba{s}lat'; $bOk.Size = New-Object System.Drawing.Size(126, 34); $bOk.Location = New-Object System.Drawing.Point(($f.ClientSize.Width - 142), 13); $bOk.Anchor = 'Top, Right'; $bOk.FlatStyle = 'Flat'; $bOk.FlatAppearance.BorderSize = 0; $bOk.BackColor = $blue; $bOk.ForeColor = [System.Drawing.Color]::White; $bOk.Font = $fB; $ft.Controls.Add($bOk)"
+    AddLn s, "$tabs = New-Object System.Windows.Forms.TabControl; $tabs.Dock = 'Fill'; $tabs.Padding = New-Object System.Drawing.Point(14, 6)"
+    AddLn s, "$f.Controls.Add($tabs); $f.Controls.Add($hd); $f.Controls.Add($ft); $tabs.BringToFront()"
+    AddLn s, "function NewTab($title) { $tp = New-Object System.Windows.Forms.TabPage; $tp.Text = $title; $tp.BackColor = [System.Drawing.Color]::White; $fl = New-Object System.Windows.Forms.FlowLayoutPanel; $fl.Dock = 'Fill'; $fl.FlowDirection = 'TopDown'; $fl.WrapContents = $false; $fl.AutoScroll = $true; $fl.Padding = (Pad 18 8 18 12); $tp.Controls.Add($fl); [void]$tabs.TabPages.Add($tp); return $fl }"
+End Sub
+
+' Varsayilanlar dugmesi, iptal, pencereyi gosterme. $KEEP = korunacak ayarlar, Sync = macroda tanimli
+Sub PsTail(s As String)
+    AddLn s, "Sync"
+    AddLn s, "$bDef.Add_Click({ if ([System.Windows.Forms.MessageBox]::Show($f, 'T{u}m ayarlar varsay{i}lana d{o}ns{u}n m{u}? Klas{o}r ve dosya yollar{i} korunur.', $T, 'YesNo', 'Question') -eq 'Yes') { foreach ($k in @($D.Keys)) { if ($KEEP -notcontains $k) { SetVal $k $D[$k] } }; Sync } })"
+    AddLn s, "$bNo.Add_Click({ $f.Close() })"
+    AddLn s, "$f.AcceptButton = $bOk"
+    AddLn s, "$f.CancelButton = $bNo"
+    AddLn s, "[void]$f.ShowDialog()"
+    AddLn s, "if (-not (Test-Path -LiteralPath $out)) { [IO.File]::WriteAllText($out, 'OK=0', [Text.Encoding]::Unicode) }"
+End Sub
+
+' Betigi yazar, calistirir, sonucu opt'a okur. 1 = Baslat, 0 = Iptal, -1 = acilamadi
+Function RunPs(s As String, ps As String, res As String) As Integer
+    Dim ts As Object, txt As String, k As Variant, v As String
+    RunPs = -1
+    On Error GoTo Fail
+    Set ts = fso.CreateTextFile(ps, True, True)      ' Unicode: Turkce harfler bozulmasin
+    ts.Write s
+    ts.Close
+    CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File " & Chr(34) & ps & Chr(34), 0, True
+
+    If Not fso.FileExists(res) Then Exit Function    ' PowerShell calismadi -> soru kutulari
+    Set ts = fso.OpenTextFile(res, 1, False, -1)
+    txt = ts.ReadAll
+    ts.Close
+    If KV(txt, "ERR") <> Chr(1) Then
+        AppMsg TR("Ayar penceresi a{c}{i}lamad{i}, sorularla devam edilecek.") & vbCrLf & vbCrLf & KV(txt, "ERR"), vbExclamation, MACRO_TITLE
+        Exit Function
+    End If
+    If KV(txt, "OK") <> "1" Then
+        RunPs = 0
+        Exit Function
+    End If
+    For Each k In defs.Keys
+        v = KV(txt, CStr(k))
+        If v <> Chr(1) Then opt(CStr(k)) = v
+    Next
+    RunPs = 1
+    Exit Function
+Fail:
+    RunPs = -1
+End Function
+
+' Gecici dosya yollari (TEMP klasoru)
+Function TempPath(fileName As String) As String
+    Dim tmp As String
+    tmp = Environ("TEMP")
+    If tmp = "" Then tmp = fso.GetSpecialFolder(2).Path
+    TempPath = fso.BuildPath(tmp, fileName)
+End Function
+
+Sub AddLn(s As String, ByVal lineText As String)
+    s = s & TR(lineText) & vbCrLf
+End Sub
+
+' Deger satirlari (yol vb.) harf kodu cevrilmeden
+Sub AddRaw(s As String, ByVal lineText As String)
+    s = s & lineText & vbCrLf
+End Sub
+
+Function PsQ(ByVal v As String) As String
+    PsQ = "'" & Replace(Replace(Replace(v, "'", "''"), ChrW(8217), "''"), ChrW(8216), "''") & "'"
+End Function
+
+' "ANAHTAR=deger" satirlarindan degeri okur; anahtar yoksa Chr(1)
+Function KV(txt As String, key As String) As String
+    Dim lines As Variant, i As Long, ln As String
+    KV = Chr(1)
+    lines = Split(Replace(txt, vbCr, ""), vbLf)
+    For i = 0 To UBound(lines)
+        ln = lines(i)
+        If Left(ln, 1) = ChrW(65279) Then ln = Mid(ln, 2)
+        If UCase(Left(ln, Len(key) + 1)) = UCase(key) & "=" Then
+            KV = Mid(ln, Len(key) + 2)
+            Exit Function
+        End If
+    Next
+End Function
+
+' ================= ORTAK: YARDIMCILAR =================
+Function SkipFolder(nm As String) As Boolean
+    Dim i As Long, w As String
+    SkipFolder = False
+    If Not IsArray(skipDirs) Then Exit Function
+    For i = 0 To UBound(skipDirs)
+        w = LCase(Trim(skipDirs(i)))
+        If w <> "" Then
+            If InStr(LCase(nm), w) > 0 Then
+                SkipFolder = True
+                Exit Function
+            End If
+        End If
+    Next
+End Function
+
+' Dizide ad var mi (buyuk/kucuk harf farksiz)
+Function InList(arr As Variant, nm As String) As Boolean
+    Dim i As Long
+    InList = False
+    If Not IsArray(arr) Then Exit Function
+    For i = LBound(arr) To UBound(arr)
+        If LCase(CStr(arr(i))) = LCase(nm) Then
+            InList = True
+            Exit Function
+        End If
+    Next
+End Function
+
+Function IsSavedAsm(d As Object) As Boolean
+    Dim t As Long, p As String
+    IsSavedAsm = False
+    If d Is Nothing Then Exit Function
+    On Error Resume Next
+    t = d.GetType
+    p = d.GetPathName
+    On Error GoTo 0
+    IsSavedAsm = (t = swDocASSEMBLY And p <> "")
+End Function
+
+' Rapor dosyasi (Unicode). Donus: yol ya da bos
+Function WriteReport(folder As String, fileName As String, txt As String) As String
+    Dim p As String, ts As Object
+    WriteReport = ""
+    On Error Resume Next
+    p = fso.BuildPath(folder, fileName)
+    Set ts = fso.CreateTextFile(p, True, True)
+    If Not ts Is Nothing Then
+        ts.Write txt
+        ts.Close
+        WriteReport = p
+    End If
+    On Error GoTo 0
+End Function
+
+Function Max2(a As Double, b As Double) As Double
+    If a > b Then Max2 = a Else Max2 = b
+End Function
+
+Function Min2(a As Double, b As Double) As Double
+    If a < b Then Min2 = a Else Min2 = b
+End Function
+
+
+Sub AppInit(ByVal macroName As String)
+    appAuto = False
+    Set appJob = CreateObject("Scripting.Dictionary")
+    appJob.CompareMode = 1
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object, ln As String, k As Long
+    Set f = CreateObject("Scripting.FileSystemObject")
+    p = f.BuildPath(Environ("TEMP"), "MontajEditor_is.txt")
+    If Not f.FileExists(p) Then Exit Sub
+    Set ts = f.OpenTextFile(p, 1, False, -1)
+    If ts Is Nothing Then Exit Sub
+    Do While Not ts.AtEndOfStream
+        ln = ts.ReadLine
+        k = InStr(ln, "=")
+        If k > 1 Then appJob(Trim(Left(ln, k - 1))) = Mid(ln, k + 1)
+    Loop
+    ts.Close
+    If StrComp(AppVal("MACRO", ""), macroName, vbTextCompare) <> 0 Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    f.DeleteFile p, True
+    If Format(Now, "yyyymmddhhnnss") > AppVal("EXPIRES", "0") Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    appAuto = True
+    AppWrite "status=started", False
+End Sub
+
+' Is dosyasindaki deger (yoksa varsayilan)
+Function AppVal(ByVal k As String, ByVal def As String) As String
+    AppVal = def
+    If appJob Is Nothing Then Exit Function
+    If appJob.Exists(k) Then AppVal = appJob(k)
+End Function
+
+' Sonuc dosyasina satir ekler (UTF-16)
+Sub AppWrite(ByVal s As String, ByVal append As Boolean)
+    If Not appAuto Then Exit Sub
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object
+    p = AppVal("RESULT", "")
+    If p = "" Then Exit Sub
+    Set f = CreateObject("Scripting.FileSystemObject")
+    If append And f.FileExists(p) Then
+        Set ts = f.OpenTextFile(p, 8, True, -1)
+    Else
+        Set ts = f.CreateTextFile(p, True, True)
+    End If
+    If ts Is Nothing Then Exit Sub
+    ts.WriteLine s
+    ts.Close
+End Sub
+
+' MsgBox yerine. Otomatik modda mesaj sonuca yazilir ve autoAns doner.
+Function AppMsg(ByVal prompt As String, Optional ByVal buttons As Long = 0, Optional ByVal title As String = "", Optional ByVal autoAns As Long = 1) As Long
+    If appAuto Then
+        AppWrite "msg=" & Replace(Replace(prompt, vbCrLf, "\n"), vbLf, "\n"), True
+        AppMsg = autoAns
+    Else
+        AppMsg = MsgBox(prompt, buttons, title)
+    End If
+End Function
+
+' InputBox yerine. Otomatik modda is dosyasindaki key degeri doner.
+Function AppText(ByVal prompt As String, ByVal title As String, ByVal def As String, ByVal key As String) As String
+    If appAuto Then
+        AppText = AppVal(key, def)
+    Else
+        AppText = InputBox(prompt, title, def)
+    End If
+End Function
+
+' Is dosyasindaki OPT.<ANAHTAR>=deger satirlarini ayar sozlugune yazar
+Sub AppOverlay(o As Object)
+    If Not appAuto Then Exit Sub
+    Dim k As Variant
+    For Each k In appJob.Keys
+        If UCase(Left(CStr(k), 4)) = "OPT." Then o(UCase(Mid(CStr(k), 5))) = appJob(k)
+    Next
+End Sub
+
+' Makro sonu: durum ve rapor dosyasi
+Sub AppDone(ByVal status As String, Optional ByVal report As String = "")
+    If report <> "" Then AppWrite "report=" & report, True
+    AppWrite "status=" & status, True
+End Sub
+
+' Evet/Hayir sorusunun otomatik cevabi: is dosyasinda key = yesValue ise Evet, degilse Hayir
+Function AppYN(ByVal key As String, ByVal yesValue As String, ByVal def As String) As Long
+    If StrComp(AppVal(key, def), yesValue, vbTextCompare) = 0 Then AppYN = vbYes Else AppYN = vbNo
+End Function

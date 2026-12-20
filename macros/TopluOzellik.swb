@@ -1,0 +1,1152 @@
+' TopluOzellik.swb
+' Klasordeki (alt klasorler dahil) .SLDPRT ve .SLDASM dosyalarina zorunlu property'leri yazar:
+'   Malzeme    = "SW-Material@<dosyaadi>"   (malzeme ATANMAZ, sadece baglanti yazilir)
+'   Agirlik    = "SW-Mass@<dosyaadi>"
+'   TeminSekli = tasarim yontemine gore OTOMATIK (asagiya bak)
+'   Adet       = ana montajda kac kez kullanildigi (alt montajlar dahil)
+' Configuration Properties sekmesine de ayni degerler o konfigurasyona bagli yazilir
+' (ornek: "SW-Mass@@Default@parca.SLDPRT").
+'
+' AYAR EKRANI: makro calisinca modern bir ayar penceresi acilir (5 sekme, her ayarin altinda
+' aciklamasi var): Genel, Ozellikler, Temin Sekli, Adet, Gelismis. Son secimler hatirlanir.
+' "Varsayilanlar" dugmesi tum ayarlari fabrika degerine dondurur (klasor ve montaj kalir).
+' Pencere acilamazsa (PowerShell engelli) eski soru kutulari gelir.
+'
+' TeminSekli otomatik karar (sirayla, ilk uyan gecerli):
+'   1. Montaj dosyasi (.SLDASM)                               -> Montaj
+'   2. Toolbox parcasi veya 3Dfindit/tedarikci ozelligi var  -> Hazir Alim
+'   3. Kaynakli yapi (weldment / structural member)          -> Kaynakli Imalat
+'   4. Sheet metal, en az bir bukum var                       -> Bukum
+'   5. Sheet metal, hic bukum yok (duz levha)                 -> Lazer Kesim
+'   6. Ice aktarilmis govde (STEP/IGES vb. indirilen dosya)    -> Hazir Alim
+'   7. Diger tum parcalar                                     -> Talasli Imalat
+' Yazilan degerler ve property adlari ayar ekranindan degistirilebilir (PDM kartiyla ayni olmali).
+'
+' Adet: bastirilmis, BOM'dan haric, zarf ve sanal bilesenler sayilmaz.
+' Ana montajda hic kullanilmayan dosyanin Adet'ine dokunulmaz, sonda listelenir.
+'
+' Deneme modu: dosyalar incelenir, hicbir sey yazilmaz ve kaydedilmez.
+' Rapor: masaustune TopluOzellik_Rapor_<tarih>.csv (Excel ile acilir).
+' Calistirma: Tools > Macro > Run > dosya turu *.swb > bu dosyayi sec.
+' PDM kasasinda dosyalar once check-out edilmeli, yoksa kaydedilemez (salt okunur).
+
+Option Explicit
+
+Const swDocPART As Long = 1
+Const swDocASSEMBLY As Long = 2
+Const swOpenDocOptions_Silent As Long = 1
+Const swSaveAsOptions_Silent As Long = 1
+Const swCustomInfoText As Long = 30
+Const swCustomPropertyReplaceValue As Long = 2
+Const REG_APP As String = "SWMacros"
+Const REG_SEC As String = "TopluOzellik"
+
+Dim swApp As Object
+Dim fso As Object
+Dim opt As Object            ' ayar adi -> deger (metin, "1"/"0" acik/kapali)
+Dim defs As Object           ' ayar adi -> fabrika degeri
+Dim okCount As Long, skipCount As Long
+Dim failList As String, missingList As String
+Dim reportText As String
+Dim dryRun As Boolean
+Dim skipDirs As Variant
+
+' Property adlari ve TeminSekli degerleri (ayarlardan)
+Dim P_MALZEME As String, P_AGIRLIK As String, P_TEMIN As String, P_ADET As String
+Dim T_LAZER As String, T_TALASLI As String, T_HAZIR As String
+Dim T_KAYNAKLI As String, T_MONTAJ As String, T_BUKUM As String
+Dim cntLazer As Long, cntBukum As Long, cntTalasli As Long, cntHazir As Long, cntKaynakli As Long, cntMontaj As Long
+
+' Son incelenen parcanin turu (DetectTemin doldurur)
+Dim curIsImport As Boolean, curIsToolbox As Boolean
+
+' Adet (ana montajdan)
+Dim haveQty As Boolean
+Dim mainAsmName As String
+Dim qtyFile As Object        ' dosya adi (kucuk harf) -> toplam adet
+Dim qtyCfg As Object         ' dosya adi|konfig (kucuk harf) -> adet
+Dim qtyTotal As Long
+Dim notInAsmCount As Long
+Dim notInAsmList As String
+
+' ================= UYGULAMADAN CALISTIRMA (Montaj Editoru) =================
+' Uygulama makroyu calistirmadan once %TEMP%\MontajEditor_is.txt is dosyasini yazar
+' (UTF-16, satir basina ANAHTAR=deger). MACRO bu makronun adi ve EXPIRES gecmemisse
+' makro OTOMATIK modda calisir: pencere ve soru kutusu acmaz, degerleri is dosyasindan alir,
+' mesajlari RESULT dosyasina yazar. Is dosyasi okununca silinir. Elle calistirmada hicbir sey degismez.
+Dim appAuto As Boolean
+Dim appJob As Object
+
+Sub main()
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+
+    AppInit "TopluOzellik"
+    InitDefaults
+    LoadSettings
+    AppOverlay opt
+    Dim ui As Integer
+    If appAuto Then ui = 1 Else ui = ShowSettings()
+    If ui = 0 Then Exit Sub
+    If ui < 0 Then
+        If Not OldPrompts() Then Exit Sub
+    End If
+    ApplySettings
+
+    Dim folder As String
+    folder = OptTxt("FOLDER")
+    If Not fso.FolderExists(folder) Then
+        AppMsg TR("Klas{o}r bulunamad{i}: ") & folder, vbExclamation, "Toplu Ozellik"
+        Exit Sub
+    End If
+    If Not OptOn("PARTS") And Not OptOn("ASMFILES") Then
+        AppMsg TR("{I}{s}lenecek dosya t{u}r{u} se{c}ilmedi (par{c}a / montaj)."), vbExclamation, "Toplu Ozellik"
+        Exit Sub
+    End If
+    If Not OptOn("TEMIN") And Not OptOn("MALZEME") And Not OptOn("AGIRLIK") And Not OptOn("ADET") Then
+        AppMsg TR("Yaz{i}lacak bir {s}ey se{c}ilmedi."), vbExclamation, "Toplu Ozellik"
+        Exit Sub
+    End If
+    If Not OptOn("CUSTOM") And OptTxt("CFGMODE") = "none" Then
+        AppMsg TR("Custom da Configuration Properties de kapal{i}; hi{c}bir yere yaz{i}lmaz."), vbExclamation, "Toplu Ozellik"
+        Exit Sub
+    End If
+    If Not appAuto Then SaveSettings
+
+    ' --- Ana montaj: adetler buna gore ---
+    haveQty = False
+    notInAsmCount = 0
+    notInAsmList = ""
+    If OptOn("ADET") Then
+        Dim asmPath As String
+        asmPath = OptTxt("ASM")
+        If Not fso.FileExists(asmPath) Or LCase(fso.GetExtensionName(asmPath)) <> "sldasm" Then
+            AppMsg TR("Ana montaj bulunamad{i}: ") & asmPath, vbExclamation, "Toplu Ozellik"
+            Exit Sub
+        End If
+        If Not CountQuantities(asmPath) Then Exit Sub
+    End If
+
+    okCount = 0: skipCount = 0
+    failList = "": missingList = ""
+    cntLazer = 0: cntBukum = 0: cntTalasli = 0: cntHazir = 0: cntKaynakli = 0: cntMontaj = 0
+    reportText = TR("Dosya") & vbTab & TR("Klas{o}r") & vbTab & P_TEMIN & vbTab & P_ADET & vbTab & TR("Durum") & vbCrLf
+    ProcessFolder fso.GetFolder(folder)
+
+    Dim msg As String
+    If dryRun Then msg = TR("DENEME MODU: hi{c}bir dosya de{g}i{s}tirilmedi ve kaydedilmedi.") & vbCrLf & vbCrLf
+    If dryRun Then
+        msg = msg & okCount & TR(" dosya incelendi.")
+    Else
+        msg = msg & okCount & TR(" dosya g{u}ncellendi.")
+    End If
+    If skipCount > 0 Then msg = msg & vbCrLf & skipCount & TR(" dosya atland{i} (STEP / Toolbox, ayar ekran{i}ndaki se{c}ime g{o}re)")
+    If OptOn("TEMIN") Then
+        msg = msg & vbCrLf & vbCrLf & P_TEMIN & TR(" (yaz{i}lan):") & vbCrLf & _
+              "  " & T_LAZER & ": " & cntLazer & vbCrLf & _
+              "  " & T_BUKUM & ": " & cntBukum & vbCrLf & _
+              "  " & T_TALASLI & ": " & cntTalasli & vbCrLf & _
+              "  " & T_HAZIR & ": " & cntHazir & vbCrLf & _
+              "  " & T_KAYNAKLI & ": " & cntKaynakli & vbCrLf & _
+              "  " & T_MONTAJ & ": " & cntMontaj
+    End If
+    If haveQty Then
+        msg = msg & vbCrLf & vbCrLf & P_ADET & ": ana montaj " & mainAsmName & " (" & qtyFile.Count & TR(" farkl{i} dosya, toplam ") & qtyTotal & " adet)"
+        If notInAsmCount > 0 Then msg = msg & vbCrLf & TR("Ana montajda kullan{i}lmayan (Adet yaz{i}lmad{i}): ") & notInAsmCount & vbCrLf & notInAsmList
+    End If
+    If missingList <> "" Then msg = msg & vbCrLf & vbCrLf & TR("{O}zelli{g}i / malzemesi bo{s} olan:") & vbCrLf & ShortList(missingList)
+    If failList <> "" Then msg = msg & vbCrLf & vbCrLf & TR("Hata / kaydedilemeyen:") & vbCrLf & ShortList(failList)
+    If OptOn("REPORT") Then
+        Dim rp As String
+        rp = SaveReport()
+        If rp <> "" Then
+            msg = msg & vbCrLf & vbCrLf & "Rapor: " & rp
+        Else
+            msg = msg & vbCrLf & vbCrLf & TR("Rapor dosyas{i} kaydedilemedi.")
+        End If
+    End If
+    AppMsg msg, vbInformation, "Toplu Ozellik"
+    AppDone "ok", rp
+End Sub
+
+' Uzun listeyi ekrana sigacak kadar kisaltir (tam liste raporda)
+Function ShortList(ByVal txt As String) As String
+    Dim parts As Variant, i As Long, r As String
+    parts = Split(txt, vbCrLf)
+    For i = 0 To UBound(parts)
+        If i >= 25 Then
+            r = r & "  ... (" & (UBound(parts) - i) & TR(" tane daha; tam liste i{c}in Rapor se{c}ene{g}ini a{c})") & vbCrLf
+            Exit For
+        End If
+        If parts(i) <> "" Then r = r & parts(i) & vbCrLf
+    Next
+    ShortList = r
+End Function
+
+' ================= AYARLAR =================
+Sub InitDefaults()
+    Set defs = CreateObject("Scripting.Dictionary")
+    defs.CompareMode = 1
+    ' Genel
+    defs("FOLDER") = ""
+    defs("SUBFOLDERS") = "1"
+    defs("SKIPDIRS") = ""
+    defs("PARTS") = "1"
+    defs("ASMFILES") = "1"
+    defs("STEP") = "1"
+    defs("TOOLBOX") = "1"
+    ' Ozellikler
+    defs("CUSTOM") = "1"
+    defs("CFGMODE") = "all"
+    defs("MALZEME") = "1"
+    defs("P_MALZEME") = "Malzeme"
+    defs("AGIRLIK") = "1"
+    defs("P_AGIRLIK") = TR("A{g}{i}rl{i}k")
+    defs("TEMIN") = "1"
+    defs("P_TEMIN") = "TeminSekli"
+    defs("OVERWRITE") = "0"
+    ' Temin Sekli
+    defs("BUKUM") = "1"
+    defs("STEPHAZIR") = "1"
+    defs("V_MONTAJ") = "Montaj"
+    defs("V_HAZIR") = TR("Haz{i}r Al{i}m")
+    defs("V_KAYNAKLI") = TR("Kaynakl{i} {I}malat")
+    defs("V_BUKUM") = TR("B{u}k{u}m")
+    defs("V_LAZER") = "Lazer Kesim"
+    defs("V_TALASLI") = TR("Tala{s}l{i} {I}malat")
+    defs("VENDOR") = "CNSORDERNO;CNSTYPECODE;Manufacturer;Supplier;Vendor;Hersteller"
+    ' Adet
+    defs("ADET") = "1"
+    defs("ASM") = ""
+    defs("P_ADET") = "Adet"
+    defs("ADETCFG") = "1"
+    defs("ADETZERO") = "1"
+    ' Gelismis
+    defs("DRYRUN") = "0"
+    defs("REPORT") = "0"
+    defs("REBUILD") = "1"
+End Sub
+
+Sub LoadSettings()
+    Dim k As Variant, v As String
+    Set opt = CreateObject("Scripting.Dictionary")
+    opt.CompareMode = 1
+    For Each k In defs.Keys
+        v = GetSetting(REG_APP, REG_SEC, CStr(k), Chr(1))
+        If v = Chr(1) Then v = defs(k) Else v = DecTxt(v)
+        opt(CStr(k)) = v
+    Next
+    ' eski surumden kalan ayarlar
+    If opt("ASM") = "" Then opt("ASM") = DecTxt(GetSetting(REG_APP, REG_SEC, "MainAsm", ""))
+    If GetSetting(REG_APP, REG_SEC, "CFGMODE", "") = "" Then
+        If GetSetting(REG_APP, REG_SEC, "AllCfg", "1") = "0" Then opt("CFGMODE") = "active"
+    End If
+
+    ' Acik belge varsa: klasor onun klasoru, montajsa ana montaj o
+    Dim d As Object
+    On Error Resume Next
+    Set d = swApp.ActiveDoc
+    If Not d Is Nothing Then
+        If d.GetPathName <> "" Then
+            opt("FOLDER") = fso.GetParentFolderName(d.GetPathName)
+            If d.GetType = swDocASSEMBLY Then opt("ASM") = d.GetPathName
+        End If
+    End If
+    On Error GoTo 0
+
+    Dim a As String, f As String
+    a = opt("ASM")
+    f = opt("FOLDER")
+    If a <> "" Then
+        If Not fso.FileExists(a) Then a = ""
+    End If
+    If a <> "" And f <> "" Then
+        If LCase(Left(a, Len(f))) <> LCase(f) Then a = ""
+    End If
+    If a = "" And f <> "" Then
+        If fso.FolderExists(f) Then a = SingleAsm(f)
+    End If
+    opt("ASM") = a
+End Sub
+
+Sub SaveSettings()
+    Dim k As Variant
+    For Each k In defs.Keys
+        SaveSetting REG_APP, REG_SEC, CStr(k), EncTxt(opt(CStr(k)))
+    Next
+End Sub
+
+' Ayarlari calisma degiskenlerine aktarir
+Sub ApplySettings()
+    P_MALZEME = OptName("P_MALZEME")
+    P_AGIRLIK = OptName("P_AGIRLIK")
+    P_TEMIN = OptName("P_TEMIN")
+    P_ADET = OptName("P_ADET")
+    T_MONTAJ = OptName("V_MONTAJ")
+    T_HAZIR = OptName("V_HAZIR")
+    T_KAYNAKLI = OptName("V_KAYNAKLI")
+    T_BUKUM = OptName("V_BUKUM")
+    T_LAZER = OptName("V_LAZER")
+    T_TALASLI = OptName("V_TALASLI")
+    dryRun = OptOn("DRYRUN")
+    skipDirs = Split(OptTxt("SKIPDIRS"), ";")
+End Sub
+
+Function OptOn(key As String) As Boolean
+    OptOn = (opt(key) = "1")
+End Function
+
+Function OptTxt(key As String) As String
+    OptTxt = Trim(opt(key))
+End Function
+
+' Bos birakilan ad / deger yerine fabrika degeri
+Function OptName(key As String) As String
+    OptName = Trim(opt(key))
+    If OptName = "" Then OptName = defs(key)
+End Function
+
+' Kayit defterine Turkce harfleri bozmadan yazmak icin: g -> &#287;
+Function EncTxt(ByVal s As String) As String
+    Dim i As Long, c As String, n As Long, r As String
+    For i = 1 To Len(s)
+        c = Mid(s, i, 1)
+        n = AscW(c) And &HFFFF&
+        If n > 126 Or c = "&" Then r = r & "&#" & n & ";" Else r = r & c
+    Next
+    EncTxt = r
+End Function
+
+Function DecTxt(ByVal s As String) As String
+    Dim p As Long, q As Long, r As String, num As String
+    p = InStr(s, "&#")
+    Do While p > 0
+        q = InStr(p, s, ";")
+        If q = 0 Then Exit Do
+        num = Mid(s, p + 2, q - p - 2)
+        If num <> "" And num Like String(Len(num), "#") And Len(num) <= 5 Then
+            r = r & Left(s, p - 1) & ChrW(CLng(num))
+            s = Mid(s, q + 1)
+        Else
+            r = r & Left(s, p + 1)
+            s = Mid(s, p + 2)
+        End If
+        p = InStr(s, "&#")
+    Loop
+    DecTxt = r & s
+End Function
+
+' Turkce harf kodlari: {g}=g yumusak, {i}=noktasiz i, {I}=noktali I, {s}=s cedilla, {c}, {o}, {u}
+' (makro dosyasi duz ASCII kalsin diye)
+Function TR(ByVal s As String) As String
+    s = Replace(s, "{g}", ChrW(287)): s = Replace(s, "{G}", ChrW(286))
+    s = Replace(s, "{i}", ChrW(305)): s = Replace(s, "{I}", ChrW(304))
+    s = Replace(s, "{s}", ChrW(351)): s = Replace(s, "{S}", ChrW(350))
+    s = Replace(s, "{c}", ChrW(231)): s = Replace(s, "{C}", ChrW(199))
+    s = Replace(s, "{o}", ChrW(246)): s = Replace(s, "{O}", ChrW(214))
+    s = Replace(s, "{u}", ChrW(252)): s = Replace(s, "{U}", ChrW(220))
+    s = Replace(s, "{>}", ChrW(8594))
+    TR = s
+End Function
+
+' ================= AYAR PENCERESI =================
+' PowerShell / Windows Forms. Donus: 1 = Baslat, 0 = Iptal, -1 = acilamadi
+Function ShowSettings() As Integer
+    Dim tmp As String, ps As String, res As String, s As String, ts As Object, txt As String
+    Dim k As Variant, v As String
+    ShowSettings = -1
+    On Error GoTo Fail
+    tmp = Environ("TEMP")
+    If tmp = "" Then tmp = fso.GetSpecialFolder(2).Path
+    ps = fso.BuildPath(tmp, "TopluOzellik_ayar.ps1")
+    res = fso.BuildPath(tmp, "TopluOzellik_ayar.txt")
+    If fso.FileExists(res) Then fso.DeleteFile res, True
+
+    s = ""
+    AddLn s, "$ErrorActionPreference = 'Stop'"
+    AddRaw s, "$out = " & PsQ(res)
+    AddLn s, "trap { [IO.File]::WriteAllText($out, ('ERR=' + $_.Exception.Message + ' (satir ' + $_.InvocationInfo.ScriptLineNumber + ')'), [Text.Encoding]::Unicode); exit 1 }"
+    AddLn s, "Add-Type -AssemblyName System.Windows.Forms"
+    AddLn s, "Add-Type -AssemblyName System.Drawing"
+    AddLn s, "[System.Windows.Forms.Application]::EnableVisualStyles()"
+    AddLn s, "$S = @{}; $D = @{}; $C = @{}; $R = @{}"
+    For Each k In defs.Keys
+        AddRaw s, "$S['" & k & "'] = " & PsQ(opt(CStr(k)))
+        AddRaw s, "$D['" & k & "'] = " & PsQ(defs(k))
+    Next
+    AddLn s, "$blue = [System.Drawing.Color]::FromArgb(31, 78, 121)"
+    AddLn s, "$gray = [System.Drawing.Color]::FromArgb(100, 100, 100)"
+    AddLn s, "$light = [System.Drawing.Color]::FromArgb(242, 245, 249)"
+    AddLn s, "$fN = New-Object System.Drawing.Font('Segoe UI', 9.5)"
+    AddLn s, "$fB = New-Object System.Drawing.Font('Segoe UI Semibold', 9.5)"
+    AddLn s, "$fD = New-Object System.Drawing.Font('Segoe UI', 8.75)"
+    AddLn s, "$fH = New-Object System.Drawing.Font('Segoe UI Semibold', 11)"
+    AddLn s, "function Pad($l, $t, $r, $b) { New-Object System.Windows.Forms.Padding($l, $t, $r, $b) }"
+    AddLn s, "function Sec($fl, $t) { $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.ForeColor = $blue; $l.Font = $fH; $l.Margin = (Pad 0 12 0 4); $fl.Controls.Add($l) }"
+    AddLn s, "function Desc($fl, $t) { $l = New-Object System.Windows.Forms.Label; $l.Text = ($t -replace '\|', [Environment]::NewLine); $l.AutoSize = $true; $l.MaximumSize = New-Object System.Drawing.Size(700, 0); $l.ForeColor = $gray; $l.Font = $fD; $l.Margin = (Pad 22 0 0 8); $fl.Controls.Add($l) }"
+    AddLn s, "function Chk($fl, $k, $t, $d) { $cb = New-Object System.Windows.Forms.CheckBox; $cb.Text = $t; $cb.AutoSize = $true; $cb.Font = $fB; $cb.Checked = ($S[$k] -eq '1'); $cb.Margin = (Pad 0 4 0 0); $fl.Controls.Add($cb); $C[$k] = $cb; if ($d) { Desc $fl $d } }"
+    AddLn s, "function Txt($fl, $k, $t, $d, $mode) { $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.Font = $fB; $l.Margin = (Pad 0 6 0 2); $fl.Controls.Add($l); $row = New-Object System.Windows.Forms.FlowLayoutPanel; $row.AutoSize = $true; $row.WrapContents = $false; $row.Margin = (Pad 0 0 0 2); $tb = New-Object System.Windows.Forms.TextBox; $tb.Text = $S[$k]; $tb.Width = 590; $tb.Margin = (Pad 2 2 6 2); $row.Controls.Add($tb); if ($mode) { $b = New-Object System.Windows.Forms.Button; $b.Text = 'G{o}zat...'; $b.Width = 92; $b.Height = 26; $b.Tag = @{ tb = $tb; mode = $mode }; $b.Add_Click({ Browse $this.Tag.tb $this.Tag.mode }); $row.Controls.Add($b) }; $fl.Controls.Add($row); $C[$k] = $tb; if ($d) { Desc $fl $d } }"
+    AddLn s, "function Radio($fl, $k, $t, $opts, $d) { $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.Font = $fB; $l.Margin = (Pad 0 8 0 2); $fl.Controls.Add($l); $row = New-Object System.Windows.Forms.FlowLayoutPanel; $row.AutoSize = $true; $row.WrapContents = $false; $R[$k] = @(); foreach ($o in $opts) { $rb = New-Object System.Windows.Forms.RadioButton; $rb.Text = $o[1]; $rb.Tag = $o[0]; $rb.AutoSize = $true; $rb.Margin = (Pad 6 2 18 0); $rb.Checked = ($S[$k] -eq $o[0]); $row.Controls.Add($rb); $R[$k] += $rb }; if (-not ($R[$k] | Where-Object { $_.Checked })) { $R[$k][0].Checked = $true }; $fl.Controls.Add($row); if ($d) { Desc $fl $d } }"
+    AddLn s, "function Browse($tb, $mode) { if ($mode -eq 'folder') { $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Klas{o}r se{c}'; if ($tb.Text -and (Test-Path -LiteralPath $tb.Text)) { $d.SelectedPath = $tb.Text }; if ($d.ShowDialog($f) -eq 'OK') { $tb.Text = $d.SelectedPath } } else { $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'SOLIDWORKS montaj (*.sldasm)|*.sldasm'; $p = $C['FOLDER'].Text; if ($p -and (Test-Path -LiteralPath $p)) { $d.InitialDirectory = $p }; if ($d.ShowDialog($f) -eq 'OK') { $tb.Text = $d.FileName } } }"
+    AddLn s, "function GetVal($k) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { if ($rb.Checked) { return [string]$rb.Tag } }; return '' }; $cb = $C[$k]; if ($null -eq $cb) { return [string]$S[$k] }; if ($cb -is [System.Windows.Forms.CheckBox]) { return [string][int]$cb.Checked }; return $cb.Text.Trim().Trim([char]34) }"
+    AddLn s, "function SetVal($k, $v) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { $rb.Checked = ([string]$rb.Tag -eq $v) }; return }; $cb = $C[$k]; if ($null -eq $cb) { return }; if ($cb -is [System.Windows.Forms.CheckBox]) { $cb.Checked = ($v -eq '1') } else { $cb.Text = $v } }"
+    AddLn s, "function Warn($m) { [void][System.Windows.Forms.MessageBox]::Show($f, $m, 'Toplu {O}zellik', 'OK', 'Warning') }"
+    AddLn s, "function Sync { $C['OVERWRITE'].Enabled = $C['TEMIN'].Checked; $C['P_TEMIN'].Enabled = $C['TEMIN'].Checked; $C['P_MALZEME'].Enabled = $C['MALZEME'].Checked; $C['P_AGIRLIK'].Enabled = $C['AGIRLIK'].Checked; foreach ($k in 'ASM', 'P_ADET', 'ADETCFG') { $C[$k].Enabled = $C['ADET'].Checked }; $C['ADETZERO'].Enabled = ($C['ADET'].Checked -and $C['ADETCFG'].Checked); $C['SKIPDIRS'].Enabled = $C['SUBFOLDERS'].Checked }"
+
+    ' --- Form, baslik, alt bar ---
+    AddLn s, "$f = New-Object System.Windows.Forms.Form"
+    AddLn s, "$f.Text = 'Toplu {O}zellik - Ayarlar'"
+    AddLn s, "$f.ClientSize = New-Object System.Drawing.Size(800, 640)"
+    AddLn s, "$f.MinimumSize = New-Object System.Drawing.Size(720, 520)"
+    AddLn s, "$f.StartPosition = 'CenterScreen'"
+    AddLn s, "$f.TopMost = $true"
+    AddLn s, "$f.BackColor = [System.Drawing.Color]::White"
+    AddLn s, "$f.Font = $fN"
+    AddLn s, "$hd = New-Object System.Windows.Forms.Panel; $hd.Dock = 'Top'; $hd.Height = 74; $hd.BackColor = $blue"
+    AddLn s, "$h1 = New-Object System.Windows.Forms.Label; $h1.Text = 'Toplu {O}zellik'; $h1.ForeColor = [System.Drawing.Color]::White; $h1.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 16); $h1.AutoSize = $true; $h1.Location = New-Object System.Drawing.Point(18, 8); $hd.Controls.Add($h1)"
+    AddLn s, "$h2 = New-Object System.Windows.Forms.Label; $h2.Text = 'Par{c}a ve montajlara Malzeme, A{g}{i}rl{i}k, Temin{S}ekli ve Adet yazar. Se{c}imler hat{i}rlan{i}r.'; $h2.ForeColor = [System.Drawing.Color]::FromArgb(214, 228, 242); $h2.AutoSize = $true; $h2.Location = New-Object System.Drawing.Point(21, 46); $hd.Controls.Add($h2)"
+    AddLn s, "$ft = New-Object System.Windows.Forms.Panel; $ft.Size = New-Object System.Drawing.Size($f.ClientSize.Width, 60); $ft.Dock = 'Bottom'; $ft.BackColor = $light"
+    AddLn s, "$bDef = New-Object System.Windows.Forms.Button; $bDef.Text = 'Varsay{i}lanlar'; $bDef.Size = New-Object System.Drawing.Size(130, 34); $bDef.Location = New-Object System.Drawing.Point(16, 13); $ft.Controls.Add($bDef)"
+    AddLn s, "$bNo = New-Object System.Windows.Forms.Button; $bNo.Text = '{I}ptal'; $bNo.Size = New-Object System.Drawing.Size(110, 34); $bNo.Location = New-Object System.Drawing.Point(($f.ClientSize.Width - 256), 13); $bNo.Anchor = 'Top, Right'; $ft.Controls.Add($bNo)"
+    AddLn s, "$bOk = New-Object System.Windows.Forms.Button; $bOk.Text = 'Ba{s}lat'; $bOk.Size = New-Object System.Drawing.Size(126, 34); $bOk.Location = New-Object System.Drawing.Point(($f.ClientSize.Width - 142), 13); $bOk.Anchor = 'Top, Right'; $bOk.FlatStyle = 'Flat'; $bOk.FlatAppearance.BorderSize = 0; $bOk.BackColor = $blue; $bOk.ForeColor = [System.Drawing.Color]::White; $bOk.Font = $fB; $ft.Controls.Add($bOk)"
+    AddLn s, "$tabs = New-Object System.Windows.Forms.TabControl; $tabs.Dock = 'Fill'; $tabs.Padding = New-Object System.Drawing.Point(14, 6)"
+    AddLn s, "$f.Controls.Add($tabs); $f.Controls.Add($hd); $f.Controls.Add($ft); $tabs.BringToFront()"
+    AddLn s, "function NewTab($title) { $tp = New-Object System.Windows.Forms.TabPage; $tp.Text = $title; $tp.BackColor = [System.Drawing.Color]::White; $fl = New-Object System.Windows.Forms.FlowLayoutPanel; $fl.Dock = 'Fill'; $fl.FlowDirection = 'TopDown'; $fl.WrapContents = $false; $fl.AutoScroll = $true; $fl.Padding = (Pad 18 8 18 12); $tp.Controls.Add($fl); [void]$tabs.TabPages.Add($tp); return $fl }"
+
+    ' --- Sekme 1: Genel ---
+    AddLn s, "$p = NewTab 'Genel'"
+    AddLn s, "Sec $p 'Klas{o}r'"
+    AddLn s, "Txt $p 'FOLDER' '{I}{s}lenecek klas{o}r' 'Bu klas{o}rdeki .SLDPRT ve .SLDASM dosyalar{i}na {o}zellik yaz{i}l{i}r. SolidWorks te a{c}{i}k bir belge varsa onun klas{o}r{u} otomatik gelir.' 'folder'"
+    AddLn s, "Chk $p 'SUBFOLDERS' 'Alt klas{o}rleri de tara' 'Kapal{i}ysa sadece se{c}ilen klas{o}r{u}n kendi i{c}indeki dosyalar i{s}lenir.'"
+    AddLn s, "Txt $p 'SKIPDIRS' 'Atlanacak klas{o}rler' 'Ad{i}nda bu kelimelerden biri ge{c}en alt klas{o}rler atlan{i}r. Noktal{i} virg{u}lle ay{i}r, {o}rnek: Eski;Yedek;Ar{s}iv. Bo{s} = hi{c}biri atlanmaz.'"
+    AddLn s, "Sec $p 'Dosya t{u}rleri'"
+    AddLn s, "Chk $p 'PARTS' 'Par{c}alar{i} i{s}le (.SLDPRT)' ''"
+    AddLn s, "Chk $p 'ASMFILES' 'Montajlar{i} i{s}le (.SLDASM)' 'Montajlara Temin{S}ekli = Montaj, A{g}{i}rl{i}k ve Adet yaz{i}l{i}r. Malzeme yaz{i}lmaz.'"
+    AddLn s, "Chk $p 'STEP' 'STEP / IGES / indirilen par{c}alara da yaz' '{I}{c}e aktar{i}lm{i}{s} g{o}vdeli par{c}alar ve 3Dfindit / tedarik{c}i dosyalar{i}. Kapal{i}ysa bu par{c}alar hi{c} de{g}i{s}tirilmez, Adet de yaz{i}lmaz.'"
+    AddLn s, "Chk $p 'TOOLBOX' 'Toolbox par{c}alar{i}na da yaz' 'C{i}vata, somun, pul gibi Toolbox par{c}alar{i}. Kapal{i}ysa atlan{i}r.'"
+
+    ' --- Sekme 2: Ozellikler ---
+    AddLn s, "$p = NewTab '{O}zellikler'"
+    AddLn s, "Sec $p 'Nereye yaz{i}ls{i}n'"
+    AddLn s, "Chk $p 'CUSTOM' 'Custom sekmesine yaz' 'Dosyan{i}n genel {o}zellikleri (File Properties > Custom). PDM kart{i} genelde buray{i} okur.'"
+    AddLn s, "Radio $p 'CFGMODE' 'Configuration Properties' @(@('all', 'T{u}m konfig{u}rasyonlar'), @('active', 'Sadece aktif konfig{u}rasyon'), @('none', 'Hi{c}biri')) 'Konfig{u}rasyona {o}zel sekmeye hangi konfig{u}rasyonlar i{c}in yaz{i}ls{i}n. De{g}erler her konfig{u}rasyonun kendi malzeme ve a{g}{i}rl{i}{g}{i}na ba{g}lan{i}r.'"
+    AddLn s, "Sec $p 'Yaz{i}lacak {o}zellikler'"
+    AddLn s, "Chk $p 'MALZEME' 'Malzeme yaz' 'SW-Material ba{g}lant{i}s{i} yaz{i}l{i}r, par{c}aya atanm{i}{s} malzeme g{o}r{u}n{u}r. Malzeme ATANMAZ; malzemesi bo{s} par{c}alar sonda listelenir (atamak i{c}in MalzemeAta makrosu).'"
+    AddLn s, "Txt $p 'P_MALZEME' 'Malzeme {o}zellik ad{i}' 'PDM kart{i}ndaki adla birebir ayn{i} olmal{i}.'"
+    AddLn s, "Chk $p 'AGIRLIK' 'A{g}{i}rl{i}k yaz' 'SW-Mass ba{g}lant{i}s{i} yaz{i}l{i}r; par{c}a de{g}i{s}tik{c}e a{g}{i}rl{i}k kendili{g}inden g{u}ncellenir.'"
+    AddLn s, "Txt $p 'P_AGIRLIK' 'A{g}{i}rl{i}k {o}zellik ad{i}' ''"
+    AddLn s, "Chk $p 'TEMIN' 'Temin{S}ekli yaz' 'Par{c}an{i}n nas{i}l tasarland{i}{g}{i}na bak{i}larak otomatik se{c}ilir (Temin {S}ekli sekmesine bak).'"
+    AddLn s, "Txt $p 'P_TEMIN' 'Temin{S}ekli {o}zellik ad{i}' ''"
+    AddLn s, "Chk $p 'OVERWRITE' 'Dolu Temin{S}ekli de{g}erlerinin de {u}st{u}ne yaz' 'Kapal{i}ysa sadece bo{s} olanlara yaz{i}l{i}r; elle girdi{g}in de{g}erler korunur.'"
+
+    ' --- Sekme 3: Temin Sekli ---
+    AddLn s, "$p = NewTab 'Temin {S}ekli'"
+    AddLn s, "Sec $p 'Karar s{i}ras{i}'"
+    AddLn s, "Desc $p 'Yukar{i}dan a{s}a{g}{i}ya ilk uyan kural ge{c}erli olur:|1. Montaj dosyas{i} {>} Montaj|2. Toolbox par{c}as{i} ya da tedarik{c}i {o}zelli{g}i var {>} Haz{i}r Al{i}m|3. Kaynakl{i} yap{i} (weldment, structural member) {>} Kaynakl{i} {I}malat|4. Sac metal, en az bir b{u}k{u}m var (lazer + b{u}k{u}m dahil) {>} B{u}k{u}m|5. Sac metal, hi{c} b{u}k{u}m yok (d{u}z levha) {>} Lazer Kesim|6. {I}{c}e aktar{i}lm{i}{s} g{o}vde (STEP / IGES) {>} Haz{i}r Al{i}m|7. Di{g}er t{u}m par{c}alar {>} Tala{s}l{i} {I}malat'"
+    AddLn s, "Chk $p 'BUKUM' 'B{u}k{u}ml{u} sac{i} ayr{i} i{s}aretle (B{u}k{u}m)' 'Kapal{i}ysa b{u}k{u}ml{u} ya da d{u}z, t{u}m sac metal par{c}alar Lazer Kesim olur.'"
+    AddLn s, "Chk $p 'STEPHAZIR' '{I}{c}e aktar{i}lm{i}{s} (STEP / IGES) par{c}alar{i} Haz{i}r Al{i}m say' 'Kapal{i}ysa bu par{c}alar Tala{s}l{i} {I}malat olur (kendi tasar{i}m{i}n{i} STEP olarak ald{i}{g}{i}n par{c}alar i{c}in).'"
+    AddLn s, "Sec $p 'Yaz{i}lacak de{g}erler'"
+    AddLn s, "Desc $p 'PDM kart{i}ndaki a{c}{i}l{i}r listeyle birebir ayn{i} olmal{i} (b{u}y{u}k / k{u}{c}{u}k harf ve T{u}rk{c}e karakterler dahil). Bo{s} b{i}rak{i}l{i}rsa varsay{i}lan yaz{i}l{i}r.'"
+    AddLn s, "Txt $p 'V_MONTAJ' 'Montaj dosyalar{i}' ''"
+    AddLn s, "Txt $p 'V_HAZIR' 'Haz{i}r al{i}m (Toolbox, tedarik{c}i, STEP)' ''"
+    AddLn s, "Txt $p 'V_KAYNAKLI' 'Kaynakl{i} imalat' ''"
+    AddLn s, "Txt $p 'V_BUKUM' 'B{u}k{u}ml{u} sac' ''"
+    AddLn s, "Txt $p 'V_LAZER' 'D{u}z sac (lazer kesim)' ''"
+    AddLn s, "Txt $p 'V_TALASLI' 'Di{g}er par{c}alar (tala{s}l{i} imalat)' ''"
+    AddLn s, "Txt $p 'VENDOR' 'Tedarik{c}i {o}zellikleri' 'Par{c}ada bu adlardan biri custom {o}zellik olarak varsa par{c}a Haz{i}r Al{i}m say{i}l{i}r (3Dfindit / CADENAS ve tedarik{c}i dosyalar{i}). Noktal{i} virg{u}lle ay{i}r.'"
+
+    ' --- Sekme 4: Adet ---
+    AddLn s, "$p = NewTab 'Adet'"
+    AddLn s, "Chk $p 'ADET' 'Adet yaz' 'Her par{c}an{i}n ana montajda ka{c} kez kullan{i}ld{i}{g}{i} yaz{i}l{i}r (alt montajlar dahil). Bast{i}r{i}lm{i}{s} (suppressed), BOM d{i}{s}{i} b{i}rak{i}lan, zarf (envelope) ve sanal bile{s}enler say{i}lmaz.'"
+    AddLn s, "Txt $p 'ASM' 'Ana montaj (.SLDASM)' 'Projenin en {u}st montaj{i}. SolidWorks te a{c}{i}k belge montajsa otomatik gelir.' 'file'"
+    AddLn s, "Txt $p 'P_ADET' 'Adet {o}zellik ad{i}' ''"
+    AddLn s, "Chk $p 'ADETCFG' 'Her konfig{u}rasyona kendi adedini yaz' 'Kapal{i}ysa t{u}m konfig{u}rasyonlara toplam adet yaz{i}l{i}r. Custom sekmesine her zaman toplam yaz{i}l{i}r.'"
+    AddLn s, "Chk $p 'ADETZERO' 'Montajda kullan{i}lmayan konfig{u}rasyonlara 0 yaz' 'Kapal{i}ysa kullan{i}lmayan konfig{u}rasyonlar{i}n Adet de{g}erine dokunulmaz.'"
+    AddLn s, "Desc $p 'Ana montajda hi{c} kullan{i}lmayan dosyalar{i}n Adet de{g}erine dokunulmaz; bunlar sonda listelenir.'"
+
+    ' --- Sekme 5: Gelismis ---
+    AddLn s, "$p = NewTab 'Geli{s}mi{s}'"
+    AddLn s, "Chk $p 'DRYRUN' 'Deneme modu (hi{c}bir {s}ey yazma, kaydetme)' 'Dosyalar a{c}{i}l{i}p incelenir ama hi{c}bir {s}ey de{g}i{s}tirilmez. Sonu{c} ekran{i} ve rapor ne yaz{i}lacak oldu{g}unu g{o}sterir. {I}lk kullan{i}mda {o}nerilir.'"
+    AddLn s, "Chk $p 'REPORT' 'Rapor dosyas{i} olu{s}tur (Excel)' 'Masa{u}st{u}ne TopluOzellik_Rapor_<tarih>.csv kaydedilir: dosya, klas{o}r, Temin{S}ekli, adet, durum. Excel ile a{c}{i}l{i}r.'"
+    AddLn s, "Chk $p 'REBUILD' 'Kaydetmeden {o}nce yeniden olu{s}tur (rebuild)' 'A{g}{i}rl{i}k ve malzeme de{g}erleri g{u}ncel hesaplan{i}r. Kapatmak {c}ok b{u}y{u}k klas{o}rlerde h{i}z kazand{i}r{i}r.'"
+    AddLn s, "Sec $p 'Bilgi'"
+    AddLn s, "Desc $p 'PDM kasas{i}ndaki dosyalar {o}nce check-out edilmeli; salt okunur dosyalar kaydedilemez ve sonda listelenir.|Her yaz{i}m geri okunarak do{g}rulan{i}r.|SolidWorks te zaten a{c}{i}k olan belgeler i{s}lemden sonra a{c}{i}k kal{i}r.'"
+
+    ' --- Dugmeler ---
+    AddLn s, "foreach ($k in 'TEMIN', 'MALZEME', 'AGIRLIK', 'ADET', 'ADETCFG', 'SUBFOLDERS') { $C[$k].Add_CheckedChanged({ Sync }) }"
+    AddLn s, "Sync"
+    AddLn s, "$bDef.Add_Click({ if ([System.Windows.Forms.MessageBox]::Show($f, 'T{u}m ayarlar varsay{i}lana d{o}ns{u}n m{u}? Klas{o}r ve ana montaj korunur.', 'Toplu {O}zellik', 'YesNo', 'Question') -eq 'Yes') { foreach ($k in @($D.Keys)) { if ($k -ne 'FOLDER' -and $k -ne 'ASM') { SetVal $k $D[$k] } }; Sync } })"
+    AddLn s, "$bOk.Add_Click({"
+    AddLn s, "  $fo = GetVal 'FOLDER'"
+    AddLn s, "  if (-not $fo -or -not (Test-Path -LiteralPath $fo -PathType Container)) { $tabs.SelectedIndex = 0; Warn 'Klas{o}r bulunamad{i}. Genel sekmesinden ge{c}erli bir klas{o}r se{c}.'; return }"
+    AddLn s, "  if ((GetVal 'PARTS') -ne '1' -and (GetVal 'ASMFILES') -ne '1') { $tabs.SelectedIndex = 0; Warn 'Par{c}a ya da montajdan en az biri se{c}ili olmal{i}.'; return }"
+    AddLn s, "  if (@('TEMIN', 'MALZEME', 'AGIRLIK', 'ADET' | Where-Object { (GetVal $_) -eq '1' }).Count -eq 0) { $tabs.SelectedIndex = 1; Warn 'Yaz{i}lacak bir {s}ey se{c}ilmedi.'; return }"
+    AddLn s, "  if ((GetVal 'CUSTOM') -ne '1' -and (GetVal 'CFGMODE') -eq 'none') { $tabs.SelectedIndex = 1; Warn 'Custom da Configuration Properties de kapal{i}; hi{c}bir yere yaz{i}lmaz.'; return }"
+    AddLn s, "  if ((GetVal 'ADET') -eq '1') { $a = GetVal 'ASM'; if (-not $a -or -not $a.ToLower().EndsWith('.sldasm') -or -not (Test-Path -LiteralPath $a -PathType Leaf)) { $tabs.SelectedIndex = 3; Warn 'Adet i{c}in ana montaj (.SLDASM) bulunamad{i}. Adet sekmesinden se{c} ya da Adet yaz kutusunu kapat.'; return } }"
+    AddLn s, "  $l = @('OK=1'); foreach ($k in @($S.Keys)) { $l += ($k + '=' + (GetVal $k)) }"
+    AddLn s, "  [IO.File]::WriteAllText($out, ($l -join [Environment]::NewLine), [Text.Encoding]::Unicode)"
+    AddLn s, "  $f.Close()"
+    AddLn s, "})"
+    AddLn s, "$bNo.Add_Click({ $f.Close() })"
+    AddLn s, "$f.AcceptButton = $bOk"
+    AddLn s, "$f.CancelButton = $bNo"
+    AddLn s, "[void]$f.ShowDialog()"
+    AddLn s, "if (-not (Test-Path -LiteralPath $out)) { [IO.File]::WriteAllText($out, 'OK=0', [Text.Encoding]::Unicode) }"
+
+    Set ts = fso.CreateTextFile(ps, True, True)      ' Unicode: Turkce harfler bozulmasin
+    ts.Write s
+    ts.Close
+    CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File " & Chr(34) & ps & Chr(34), 0, True
+
+    If Not fso.FileExists(res) Then Exit Function    ' PowerShell calismadi -> eski sorular
+    Set ts = fso.OpenTextFile(res, 1, False, -1)
+    txt = ts.ReadAll
+    ts.Close
+    If KV(txt, "ERR") <> Chr(1) Then
+        AppMsg TR("Ayar penceresi a{c}{i}lamad{i}, sorularla devam edilecek.") & vbCrLf & vbCrLf & KV(txt, "ERR"), vbExclamation, "Toplu Ozellik"
+        Exit Function
+    End If
+    If KV(txt, "OK") <> "1" Then
+        ShowSettings = 0
+        Exit Function
+    End If
+    For Each k In defs.Keys
+        v = KV(txt, CStr(k))
+        If v <> Chr(1) Then opt(CStr(k)) = v
+    Next
+    ShowSettings = 1
+    Exit Function
+Fail:
+    ShowSettings = -1
+End Function
+
+Sub AddLn(s As String, ByVal lineText As String)
+    s = s & TR(lineText) & vbCrLf
+End Sub
+
+' Deger satirlari (yol vb.) harf kodu cevrilmeden
+Sub AddRaw(s As String, ByVal lineText As String)
+    s = s & lineText & vbCrLf
+End Sub
+
+Function PsQ(ByVal v As String) As String
+    PsQ = "'" & Replace(Replace(Replace(v, "'", "''"), ChrW(8217), "''"), ChrW(8216), "''") & "'"
+End Function
+
+' "ANAHTAR=deger" satirlarindan degeri okur; anahtar yoksa Chr(1)
+Function KV(txt As String, key As String) As String
+    Dim lines As Variant, i As Long, ln As String
+    KV = Chr(1)
+    lines = Split(Replace(txt, vbCr, ""), vbLf)
+    For i = 0 To UBound(lines)
+        ln = lines(i)
+        If Left(ln, 1) = ChrW(65279) Then ln = Mid(ln, 2)
+        If UCase(Left(ln, Len(key) + 1)) = UCase(key) & "=" Then
+            KV = Mid(ln, Len(key) + 2)
+            Exit Function
+        End If
+    Next
+End Function
+
+' Pencere acilamazsa eski soru kutulari
+Function OldPrompts() As Boolean
+    OldPrompts = False
+    Dim folder As String
+    folder = AppText(TR("Klas{o}r yolu (alt klas{o}rler dahil):"), "Toplu Ozellik", opt("FOLDER"), "FOLDER")
+    folder = Trim(Replace(folder, Chr(34), ""))
+    If folder = "" Then Exit Function
+    opt("FOLDER") = folder
+
+    Dim cfgAns As VbMsgBoxResult
+    cfgAns = AppMsg(TR("Configuration Properties hangi konfig{u}rasyonlara yaz{i}ls{i}n?") & vbCrLf & vbCrLf & _
+                    TR("Evet  = T{u}m konfig{u}rasyonlar") & vbCrLf & _
+                    TR("Hay{i}r = Sadece aktif konfig{u}rasyon"), vbYesNoCancel, "Toplu Ozellik")
+    If cfgAns = vbCancel Then Exit Function
+    If cfgAns = vbYes Then opt("CFGMODE") = "all" Else opt("CFGMODE") = "active"
+
+    Dim owAns As VbMsgBoxResult
+    owAns = AppMsg(TR("Dolu olan Temin{S}ekli de{g}erlerinin de {U}ST{U}NE yaz{i}ls{i}n m{i}?") & vbCrLf & vbCrLf & _
+                   TR("Evet  = Hepsini otomatik de{g}erle de{g}i{s}tir") & vbCrLf & _
+                   TR("Hay{i}r = Sadece bo{s} olanlara yaz"), vbYesNoCancel, "Toplu Ozellik")
+    If owAns = vbCancel Then Exit Function
+    If owAns = vbYes Then opt("OVERWRITE") = "1" Else opt("OVERWRITE") = "0"
+
+    Dim asmPath As String
+    If opt("ASM") = "" And fso.FolderExists(opt("FOLDER")) Then opt("ASM") = SingleAsm(opt("FOLDER"))
+    asmPath = InputBox(TR("Ana montaj (.SLDASM) dosya yolu:") & vbCrLf & _
+                       TR("Par{c}alara projede ka{c} kez kullan{i}ld{i}ysa o adet yaz{i}l{i}r (alt montajlar dahil).") & vbCrLf & vbCrLf & _
+                       TR("Bo{s} b{i}rak{i}rsan Adet yaz{i}lmaz."), "Toplu Ozellik", opt("ASM"))
+    opt("ASM") = Trim(Replace(asmPath, Chr(34), ""))
+    If opt("ASM") = "" Then opt("ADET") = "0" Else opt("ADET") = "1"
+    OldPrompts = True
+End Function
+
+' ================= ISLEM =================
+Sub ProcessFolder(fld As Object)
+    Dim f As Object, ext As String
+    For Each f In fld.Files
+        ext = LCase(fso.GetExtensionName(f.Name))
+        If Left(f.Name, 2) <> "~$" Then
+            If ext = "sldprt" And OptOn("PARTS") Then
+                ProcessFile f.Path, f.Name, swDocPART
+            ElseIf ext = "sldasm" And OptOn("ASMFILES") Then
+                ProcessFile f.Path, f.Name, swDocASSEMBLY
+            End If
+        End If
+    Next
+    If Not OptOn("SUBFOLDERS") Then Exit Sub
+    Dim sf As Object
+    For Each sf In fld.SubFolders
+        If Not SkipFolder(sf.Name) Then ProcessFolder sf
+    Next
+End Sub
+
+Function SkipFolder(nm As String) As Boolean
+    Dim i As Long, w As String
+    SkipFolder = False
+    If Not IsArray(skipDirs) Then Exit Function
+    For i = 0 To UBound(skipDirs)
+        w = LCase(Trim(skipDirs(i)))
+        If w <> "" Then
+            If InStr(LCase(nm), w) > 0 Then
+                SkipFolder = True
+                Exit Function
+            End If
+        End If
+    Next
+End Function
+
+Sub ProcessFile(path As String, fileName As String, docType As Long)
+    Dim errs As Long, warns As Long, doc As Object, wasOpen As Boolean, dirPath As String
+    dirPath = fso.GetParentFolderName(path)
+    wasOpen = Not (swApp.GetOpenDocumentByName(path) Is Nothing)
+    Set doc = swApp.OpenDoc6(path, docType, swOpenDocOptions_Silent, "", errs, warns)
+    If doc Is Nothing Then
+        failList = failList & fileName & TR(" (a{c}{i}lamad{i})") & vbCrLf
+        AddReport fileName, dirPath, "", "", TR("a{c}{i}lamad{i}")
+        Exit Sub
+    End If
+
+    Dim isAsm As Boolean
+    isAsm = (docType = swDocASSEMBLY)
+
+    ' --- TeminSekli: tasarim yontemine gore ---
+    Dim temin As String
+    temin = DetectTemin(doc, isAsm)
+
+    ' --- Ayar ekranina gore STEP / Toolbox parcalari atlanir ---
+    If Not isAsm Then
+        If (curIsImport And Not OptOn("STEP")) Or (curIsToolbox And Not OptOn("TOOLBOX")) Then
+            skipCount = skipCount + 1
+            If curIsToolbox Then
+                AddReport fileName, dirPath, temin, "", TR("atland{i} (Toolbox)")
+            Else
+                AddReport fileName, dirPath, temin, "", TR("atland{i} (STEP / indirilen)")
+            End If
+            If Not wasOpen Then swApp.CloseDoc doc.GetTitle
+            Exit Sub
+        End If
+    End If
+
+    Dim writeErr As String, empties As String, dbOut As String, teminWritten As Boolean
+    Dim cpm As Object, cfgs As Variant, i As Long, cpmC As Object
+
+    ' --- Custom sekmesi ---
+    Set cpm = doc.Extension.CustomPropertyManager("")
+    If OptOn("CUSTOM") Then WriteProps cpm, "", fileName, temin, isAsm, writeErr, teminWritten
+
+    ' --- Configuration Properties ---
+    cfgs = Empty
+    Select Case OptTxt("CFGMODE")
+        Case "all": cfgs = doc.GetConfigurationNames
+        Case "active": cfgs = Array(doc.ConfigurationManager.ActiveConfiguration.Name)
+    End Select
+    If IsArray(cfgs) Then
+        For i = 0 To UBound(cfgs)
+            Set cpmC = doc.Extension.CustomPropertyManager(cfgs(i))
+            WriteProps cpmC, CStr(cfgs(i)), fileName, temin, isAsm, writeErr, teminWritten
+        Next
+    End If
+    If teminWritten Then CountTemin temin
+
+    ' --- Adet: ana montajdaki kullanim sayisi ---
+    Dim qtyText As String
+    If haveQty Then qtyText = WriteQty(doc, fileName, cpm, cfgs, writeErr)
+
+    If dryRun Then
+        okCount = okCount + 1
+        AddReport fileName, dirPath, temin, qtyText, TR("deneme (kaydedilmedi)")
+        If Not wasOpen Then swApp.CloseDoc doc.GetTitle
+        Exit Sub
+    End If
+
+    If OptOn("REBUILD") Then doc.ForceRebuild3 False
+
+    ' --- Kontrol: malzeme ve degerler dolu mu? (sadece rapor, malzeme atanmaz) ---
+    If OptOn("CUSTOM") Then
+        If Not isAsm And OptOn("MALZEME") Then
+            If Trim(doc.GetMaterialPropertyName2("", dbOut)) = "" Then empties = empties & " Malzeme"
+        End If
+        If OptOn("AGIRLIK") Then
+            If Trim(PropValue(cpm, P_AGIRLIK, True)) = "" Then empties = empties & " " & P_AGIRLIK
+        End If
+        If OptOn("TEMIN") Then
+            If Trim(PropValue(cpm, P_TEMIN, True)) = "" Then empties = empties & " " & P_TEMIN
+        End If
+    End If
+    If IsArray(cfgs) Then
+        For i = 0 To UBound(cfgs)
+            Set cpmC = doc.Extension.CustomPropertyManager(cfgs(i))
+            If Not isAsm And OptOn("MALZEME") Then
+                If Trim(doc.GetMaterialPropertyName2(cfgs(i), dbOut)) = "" Then empties = empties & " Malzeme[" & cfgs(i) & "]"
+            End If
+            If OptOn("TEMIN") Then
+                If Trim(PropValue(cpmC, P_TEMIN, True)) = "" Then empties = empties & " " & P_TEMIN & "[" & cfgs(i) & "]"
+            End If
+        Next
+    End If
+    If empties <> "" Then missingList = missingList & fileName & ":" & empties & vbCrLf
+    If writeErr <> "" Then failList = failList & fileName & TR(" (yaz{i}lamad{i}:") & writeErr & ")" & vbCrLf
+
+    Dim saved As Boolean, status As String
+    saved = doc.Save3(swSaveAsOptions_Silent, errs, warns)
+    If saved Then
+        okCount = okCount + 1
+        status = "OK"
+        If writeErr <> "" Then status = TR("kaydedildi, yaz{i}lamayan:") & writeErr
+        If empties <> "" Then status = status & TR("; bo{s}:") & empties
+    Else
+        failList = failList & fileName & TR(" (kaydedilemedi, check-out?)") & vbCrLf
+        status = TR("KAYDED{I}LEMED{I} (check-out?)")
+    End If
+    AddReport fileName, dirPath, temin, qtyText, status
+    If Not wasOpen Then swApp.CloseDoc doc.GetTitle
+End Sub
+
+Sub AddReport(fileName As String, dirPath As String, temin As String, qty As String, status As String)
+    If Not OptOn("REPORT") Then Exit Sub
+    reportText = reportText & fileName & vbTab & dirPath & vbTab & temin & vbTab & qty & vbTab & status & vbCrLf
+End Sub
+
+' Raporu masaustune kaydeder (UTF-16, sekme ayracli: Excel dogrudan acar)
+Function SaveReport() As String
+    Dim dirOut As String, p As String, ts As Object
+    SaveReport = ""
+    On Error Resume Next
+    dirOut = CreateObject("WScript.Shell").SpecialFolders("Desktop")
+    If dirOut = "" Or Not fso.FolderExists(dirOut) Then dirOut = Environ("TEMP")
+    p = fso.BuildPath(dirOut, "TopluOzellik_Rapor_" & Format(Now, "yyyymmdd_hhnnss") & ".csv")
+    Err.Clear
+    Set ts = fso.CreateTextFile(p, True, True)
+    If Err.Number <> 0 Then Exit Function
+    ts.Write reportText
+    ts.Close
+    If Err.Number = 0 Then SaveReport = p
+End Function
+
+' Adet yazar: Custom = toplam, konfigurasyon = o konfigurasyonun adedi (veya toplam)
+' Donus: rapora yazilacak adet metni
+Function WriteQty(doc As Object, fileName As String, cpm As Object, cfgs As Variant, writeErr As String) As String
+    Dim fk As String, i As Long, n As Long, ck As String, cpmQ As Object
+    WriteQty = ""
+    fk = LCase(fileName)
+    If fk = LCase(mainAsmName) Then
+        WriteQty = "(ana montaj)"
+        Exit Function
+    End If
+    If Not qtyFile.Exists(fk) Then
+        notInAsmCount = notInAsmCount + 1
+        If notInAsmCount <= 10 Then
+            notInAsmList = notInAsmList & "  " & fileName & vbCrLf
+        ElseIf notInAsmCount = 11 Then
+            notInAsmList = notInAsmList & "  ..." & vbCrLf
+        End If
+        WriteQty = TR("montajda yok")
+        Exit Function
+    End If
+    WriteQty = CStr(qtyFile(fk))
+    If OptOn("CUSTOM") Then
+        If Not SetText(cpm, P_ADET, CStr(qtyFile(fk))) Then writeErr = writeErr & " " & P_ADET
+    End If
+    If IsArray(cfgs) Then
+        For i = 0 To UBound(cfgs)
+            If OptOn("ADETCFG") Then
+                ck = fk & "|" & LCase(CStr(cfgs(i)))
+                n = 0
+                If qtyCfg.Exists(ck) Then n = qtyCfg(ck)
+            Else
+                n = qtyFile(fk)
+            End If
+            If n > 0 Or OptOn("ADETZERO") Then
+                Set cpmQ = doc.Extension.CustomPropertyManager(cfgs(i))
+                If Not SetText(cpmQ, P_ADET, CStr(n)) Then writeErr = writeErr & " " & P_ADET & Tag(CStr(cfgs(i)))
+            End If
+        Next
+    End If
+End Function
+
+' Klasorde tek .SLDASM varsa onu dondurur
+Function SingleAsm(folder As String) As String
+    Dim f As Object, found As String, n As Long
+    SingleAsm = ""
+    On Error Resume Next
+    For Each f In fso.GetFolder(folder).Files
+        If LCase(fso.GetExtensionName(f.Name)) = "sldasm" And Left(f.Name, 2) <> "~$" Then
+            n = n + 1
+            found = f.Path
+        End If
+    Next
+    If n = 1 Then SingleAsm = found
+End Function
+
+' Ana montaj agacini sayar (alt montajlar dahil, her ornek bir adet)
+Function CountQuantities(asmPath As String) As Boolean
+    Dim errs As Long, warns As Long, asm As Object, wasOpen As Boolean
+    Dim comps As Variant, i As Long, c As Object, fk As String, ck As String, cfgName As String
+    CountQuantities = False
+    Set qtyFile = CreateObject("Scripting.Dictionary")
+    Set qtyCfg = CreateObject("Scripting.Dictionary")
+    qtyTotal = 0
+    mainAsmName = fso.GetFileName(asmPath)
+
+    wasOpen = Not (swApp.GetOpenDocumentByName(asmPath) Is Nothing)
+    Set asm = swApp.OpenDoc6(asmPath, swDocASSEMBLY, swOpenDocOptions_Silent, "", errs, warns)
+    If asm Is Nothing Then
+        AppMsg "Ana montaj acilamadi: " & asmPath
+        Exit Function
+    End If
+
+    On Error Resume Next
+    comps = asm.GetComponents(False)
+    If IsArray(comps) Then
+        For i = 0 To UBound(comps)
+            Set c = Nothing
+            Set c = comps(i)
+            If c Is Nothing Then
+            ElseIf CountsInBom(c) Then
+                fk = LCase(fso.GetFileName(c.GetPathName))
+                If fk <> "" Then
+                    cfgName = LCase(c.ReferencedConfiguration)
+                    ck = fk & "|" & cfgName
+                    If qtyFile.Exists(fk) Then qtyFile(fk) = qtyFile(fk) + 1 Else qtyFile.Add fk, 1
+                    If qtyCfg.Exists(ck) Then qtyCfg(ck) = qtyCfg(ck) + 1 Else qtyCfg.Add ck, 1
+                    qtyTotal = qtyTotal + 1
+                End If
+            End If
+        Next
+    End If
+    On Error GoTo 0
+
+    If Not wasOpen Then swApp.CloseDoc asm.GetTitle
+    If qtyFile.Count = 0 Then
+        AppMsg "Ana montajda sayilacak bilesen bulunamadi: " & asmPath
+        Exit Function
+    End If
+    haveQty = True
+    CountQuantities = True
+End Function
+' Bilesen (ve ust montajlari) BOM'a girer mi? Bastirilmis / BOM'dan haric / zarf / sanal -> hayir
+Function CountsInBom(c As Object) As Boolean
+    Dim p As Object, depth As Long
+    CountsInBom = False
+    If Not CompOk(c, True) Then Exit Function
+    On Error Resume Next
+    Set p = Nothing
+    Set p = c.GetParent
+    On Error GoTo 0
+    depth = 0
+    Do While Not p Is Nothing And depth < 50
+        If Not CompOk(p, False) Then Exit Function
+        depth = depth + 1
+        Dim q As Object
+        Set q = Nothing
+        On Error Resume Next
+        Set q = p.GetParent
+        On Error GoTo 0
+        Set p = q
+    Loop
+    CountsInBom = True
+End Function
+' Tek bilesen kontrolu; hata veren ozellik "sorun yok" sayilir
+Function CompOk(c As Object, self As Boolean) As Boolean
+    Dim b As Boolean
+    CompOk = False
+    On Error Resume Next
+    b = False: b = c.IsSuppressed
+    If b Then Exit Function
+    b = False: b = c.ExcludeFromBOM
+    If b Then Exit Function
+    If self Then
+        b = False: b = c.IsEnvelope
+        If b Then Exit Function
+        b = False: b = c.IsVirtual
+        If b Then Exit Function
+    End If
+    CompOk = True
+End Function
+
+' Bir property sekmesine (cfg = "" ise Custom) Malzeme, Agirlik, TeminSekli yazar.
+Sub WriteProps(cpm As Object, cfg As String, fileName As String, temin As String, isAsm As Boolean, _
+               writeErr As String, teminWritten As Boolean)
+    Dim link As String
+    If cfg = "" Then link = "@" & fileName Else link = "@@" & cfg & "@" & fileName
+
+    If Not isAsm And OptOn("MALZEME") Then
+        If Not SetText(cpm, P_MALZEME, """SW-Material" & link & """") Then writeErr = writeErr & " " & P_MALZEME & Tag(cfg)
+    End If
+    If OptOn("AGIRLIK") Then
+        If Not SetText(cpm, P_AGIRLIK, """SW-Mass" & link & """") Then writeErr = writeErr & " " & P_AGIRLIK & Tag(cfg)
+    End If
+    If Not OptOn("TEMIN") Then Exit Sub
+    If OptOn("OVERWRITE") Or Trim(PropValue(cpm, P_TEMIN, False)) = "" Then
+        If SetText(cpm, P_TEMIN, temin) Then
+            teminWritten = True
+        Else
+            writeErr = writeErr & " " & P_TEMIN & Tag(cfg)
+        End If
+    End If
+End Sub
+
+' ---------- TeminSekli karari ----------
+Function DetectTemin(doc As Object, isAsm As Boolean) As String
+    curIsImport = False
+    curIsToolbox = False
+    If isAsm Then
+        DetectTemin = T_MONTAJ
+        Exit Function
+    End If
+
+    curIsToolbox = IsToolbox(doc)
+    If curIsToolbox Then
+        DetectTemin = T_HAZIR
+        Exit Function
+    End If
+    If HasVendorProp(doc) Then
+        curIsImport = True
+        DetectTemin = T_HAZIR
+        Exit Function
+    End If
+
+    ' Agacta hangi tasarim yontemi kullanilmis?
+    Dim hasWeld As Boolean, hasSheet As Boolean, hasImport As Boolean, hasBend As Boolean
+    Dim feat As Object, t As String
+    Set feat = doc.FirstFeature
+    Do While Not feat Is Nothing
+        t = LCase(feat.GetTypeName2)
+        If InStr(t, "weld") > 0 Then hasWeld = True
+        If t = "sheetmetal" Or t = "smbaseflange" Or t = "flatpattern" Then hasSheet = True
+        If t = "basebody" Or InStr(t, "import") > 0 Then hasImport = True
+        If Not hasBend Then
+            If IsBendType(t) Then
+                hasBend = True
+            ElseIf SubHasBend(feat, 0) Then
+                hasBend = True
+            End If
+        End If
+        Set feat = feat.GetNextFeature
+    Loop
+
+    curIsImport = hasImport And Not hasWeld And Not hasSheet And Not hasBend
+    If hasWeld Then
+        DetectTemin = T_KAYNAKLI
+    ElseIf hasSheet Or hasBend Then
+        If hasBend And OptOn("BUKUM") Then DetectTemin = T_BUKUM Else DetectTemin = T_LAZER
+    ElseIf hasImport Then
+        If OptOn("STEPHAZIR") Then DetectTemin = T_HAZIR Else DetectTemin = T_TALASLI
+    Else
+        DetectTemin = T_TALASLI
+    End If
+End Function
+
+' Sac metal bukum ozelligi mi? (Flat Pattern altindaki bukumler dahil)
+Function IsBendType(t As String) As Boolean
+    Select Case t
+        Case "onebend", "sketchbend", "edgeflange", "smmiteredflange", "hem", "jog", _
+             "uibend", "processbends", "flattenbends", "sm3dbend", "loftedbend", "sweptflange"
+            IsBendType = True
+        Case Else
+            IsBendType = False
+    End Select
+End Function
+' Alt ozelliklerde bukum var mi? (ornek: Flat-Pattern > Bend1, Base-Flange > Bend)
+Function SubHasBend(feat As Object, ByVal depth As Long) As Boolean
+    Dim sf As Object, nx As Object
+    SubHasBend = False
+    If depth > 4 Then Exit Function
+    On Error Resume Next
+    Set sf = Nothing
+    Set sf = feat.GetFirstSubFeature
+    Do While Not sf Is Nothing
+        If IsBendType(LCase(sf.GetTypeName2)) Then
+            SubHasBend = True
+            Exit Function
+        End If
+        If SubHasBend(sf, depth + 1) Then
+            SubHasBend = True
+            Exit Function
+        End If
+        Set nx = Nothing
+        Set nx = sf.GetNextSubFeature
+        Set sf = nx
+    Loop
+End Function
+Function IsToolbox(doc As Object) As Boolean
+    On Error Resume Next
+    IsToolbox = (doc.Extension.ToolboxPartType <> 0)
+End Function
+
+Function HasVendorProp(doc As Object) As Boolean
+    HasVendorProp = False
+    Dim propNames As Variant, i As Long, j As Long, wanted As Variant, w As String
+    propNames = doc.Extension.CustomPropertyManager("").GetNames
+    If Not IsArray(propNames) Then Exit Function
+    wanted = Split(OptTxt("VENDOR"), ";")
+    For i = 0 To UBound(propNames)
+        For j = 0 To UBound(wanted)
+            w = LCase(Trim(wanted(j)))
+            If w <> "" Then
+                If LCase(Trim(propNames(i))) = w Then
+                    HasVendorProp = True
+                    Exit Function
+                End If
+            End If
+        Next
+    Next
+End Function
+
+Sub CountTemin(temin As String)
+    Select Case temin
+        Case T_LAZER: cntLazer = cntLazer + 1
+        Case T_BUKUM: cntBukum = cntBukum + 1
+        Case T_TALASLI: cntTalasli = cntTalasli + 1
+        Case T_HAZIR: cntHazir = cntHazir + 1
+        Case T_KAYNAKLI: cntKaynakli = cntKaynakli + 1
+        Case T_MONTAJ: cntMontaj = cntMontaj + 1
+    End Select
+End Sub
+
+' ---------- Yardimcilar ----------
+' Yazar ve geri okuyarak dogrular. Olmazsa (ornek: farkli tipte eski ozellik) silip tekrar yazar.
+' Deneme modunda hicbir sey yazmaz.
+Function SetText(cpm As Object, propName As String, value As String) As Boolean
+    If dryRun Then
+        SetText = True
+        Exit Function
+    End If
+    cpm.Add3 propName, swCustomInfoText, value, swCustomPropertyReplaceValue
+    If SameValue(PropValue(cpm, propName, False), value) Then
+        SetText = True
+        Exit Function
+    End If
+    cpm.Delete2 propName
+    cpm.Add3 propName, swCustomInfoText, value, swCustomPropertyReplaceValue
+    SetText = SameValue(PropValue(cpm, propName, False), value)
+End Function
+
+Function SameValue(a As String, b As String) As Boolean
+    SameValue = (LCase(Trim(Replace(a, """", ""))) = LCase(Trim(Replace(b, """", ""))))
+End Function
+Function Tag(cfg As String) As String
+    If cfg = "" Then Tag = "" Else Tag = "[" & cfg & "]"
+End Function
+' resolved = False: yazilan deger, True: hesaplanmis deger (SW-Material vb. cozulmus hali)
+Function PropValue(cpm As Object, propName As String, resolved As Boolean) As String
+    Dim valOut As String, resOut As String, wasRes As Boolean
+    cpm.Get5 propName, False, valOut, resOut, wasRes
+    If resolved Then PropValue = resOut Else PropValue = valOut
+End Function
+
+
+Sub AppInit(ByVal macroName As String)
+    appAuto = False
+    Set appJob = CreateObject("Scripting.Dictionary")
+    appJob.CompareMode = 1
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object, ln As String, k As Long
+    Set f = CreateObject("Scripting.FileSystemObject")
+    p = f.BuildPath(Environ("TEMP"), "MontajEditor_is.txt")
+    If Not f.FileExists(p) Then Exit Sub
+    Set ts = f.OpenTextFile(p, 1, False, -1)
+    If ts Is Nothing Then Exit Sub
+    Do While Not ts.AtEndOfStream
+        ln = ts.ReadLine
+        k = InStr(ln, "=")
+        If k > 1 Then appJob(Trim(Left(ln, k - 1))) = Mid(ln, k + 1)
+    Loop
+    ts.Close
+    If StrComp(AppVal("MACRO", ""), macroName, vbTextCompare) <> 0 Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    f.DeleteFile p, True
+    If Format(Now, "yyyymmddhhnnss") > AppVal("EXPIRES", "0") Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    appAuto = True
+    AppWrite "status=started", False
+End Sub
+
+' Is dosyasindaki deger (yoksa varsayilan)
+Function AppVal(ByVal k As String, ByVal def As String) As String
+    AppVal = def
+    If appJob Is Nothing Then Exit Function
+    If appJob.Exists(k) Then AppVal = appJob(k)
+End Function
+
+' Sonuc dosyasina satir ekler (UTF-16)
+Sub AppWrite(ByVal s As String, ByVal append As Boolean)
+    If Not appAuto Then Exit Sub
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object
+    p = AppVal("RESULT", "")
+    If p = "" Then Exit Sub
+    Set f = CreateObject("Scripting.FileSystemObject")
+    If append And f.FileExists(p) Then
+        Set ts = f.OpenTextFile(p, 8, True, -1)
+    Else
+        Set ts = f.CreateTextFile(p, True, True)
+    End If
+    If ts Is Nothing Then Exit Sub
+    ts.WriteLine s
+    ts.Close
+End Sub
+
+' MsgBox yerine. Otomatik modda mesaj sonuca yazilir ve autoAns doner.
+Function AppMsg(ByVal prompt As String, Optional ByVal buttons As Long = 0, Optional ByVal title As String = "", Optional ByVal autoAns As Long = 1) As Long
+    If appAuto Then
+        AppWrite "msg=" & Replace(Replace(prompt, vbCrLf, "\n"), vbLf, "\n"), True
+        AppMsg = autoAns
+    Else
+        AppMsg = MsgBox(prompt, buttons, title)
+    End If
+End Function
+
+' InputBox yerine. Otomatik modda is dosyasindaki key degeri doner.
+Function AppText(ByVal prompt As String, ByVal title As String, ByVal def As String, ByVal key As String) As String
+    If appAuto Then
+        AppText = AppVal(key, def)
+    Else
+        AppText = InputBox(prompt, title, def)
+    End If
+End Function
+
+' Is dosyasindaki OPT.<ANAHTAR>=deger satirlarini ayar sozlugune yazar
+Sub AppOverlay(o As Object)
+    If Not appAuto Then Exit Sub
+    Dim k As Variant
+    For Each k In appJob.Keys
+        If UCase(Left(CStr(k), 4)) = "OPT." Then o(UCase(Mid(CStr(k), 5))) = appJob(k)
+    Next
+End Sub
+
+' Makro sonu: durum ve rapor dosyasi
+Sub AppDone(ByVal status As String, Optional ByVal report As String = "")
+    If report <> "" Then AppWrite "report=" & report, True
+    AppWrite "status=" & status, True
+End Sub
+
+' Evet/Hayir sorusunun otomatik cevabi: is dosyasinda key = yesValue ise Evet, degilse Hayir
+Function AppYN(ByVal key As String, ByVal yesValue As String, ByVal def As String) As Long
+    If StrComp(AppVal(key, def), yesValue, vbTextCompare) = 0 Then AppYN = vbYes Else AppYN = vbNo
+End Function

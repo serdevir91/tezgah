@@ -1,0 +1,4 @@
+*.bat -text
+*.swb -text
+*.swp binary
+*.png binary

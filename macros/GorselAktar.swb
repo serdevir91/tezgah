@@ -1,0 +1,549 @@
+' GorselAktar.swb
+' Montajin gorsellerini ve malzeme listesini Montaj Editoru icin disa aktarir:
+'   - Montajin izometrik gorseli,
+'   - Patlatma gorunusleri: her patlatma ayri gorsel. OtomatikPatlatma kademeleri ("... Patlatma-1", "-2"...)
+'     kademe numarasiyla isaretlenir,
+'   - BOM'daki her parca ve alt montajin izometrik gorseli (ayni dosya + konfigurasyon bir kez),
+'   - manifest.tsv: gorsel, tur, model, konfigurasyon, kademe, oge no, parca no, aciklama, adet,
+'     temin sekli, malzeme, ust montaj, seviye. UTF-16, sekme ayracli (Excel dogrudan acar).
+' Bastirilmis, BOM disi ve zarf bilesenler atlanir. Sanal bilesenin gorseli cikarilmaz, listede kalir.
+' Cikti klasoru: montajin yaninda "<montaj>_Gorseller". Montaj Editoru bu klasoru izler ve
+' gorselleri BOM'a gore kategorize eder.
+' Calistirma: Tools > Macro > Run > *.swb, ya da Montaj Editoru > Makrolar.
+' AYARLAR asagida (Not Defteri ile degistirilebilir); uygulamadan calisinca uygulamadaki degerler gecerli.
+
+Option Explicit
+
+' ---- AYARLAR ----
+Const PARTNO_PROPS As String = "ParcaNo;Par{c}a No;PartNo;Part Number;Numara"
+Const DESC_PROPS As String = "Aciklama;A{c}{i}klama;Description;Tanim;Tan{i}m"
+Const TEMIN_PROPS As String = "TeminSekli;Temin{S}ekli;Temin {S}ekli"
+Const MAT_PROPS As String = "Malzeme;Material"
+
+Const swDocPART As Long = 1
+Const swDocASSEMBLY As Long = 2
+Const swOpenDocOptions_Silent As Long = 1
+Const swSaveAsCurrentVersion As Long = 0
+Const swSaveAsOptions_Silent As Long = 1
+Const swIsometricView As Long = 7
+Const MACRO_TITLE As String = "Gorsel Aktar"
+
+Dim swApp As Object
+Dim fso As Object
+Dim outDir As String
+Dim seen As Object          ' path|cfg -> satir indeksi
+Dim stageMap As Object      ' path|cfg -> ilk goruldugu kademe
+Dim usedNames As Object     ' gorsel adi -> path|cfg
+Dim qty As Object           ' path|cfg -> adet
+Dim rowKeys() As String
+Dim rowText() As String
+Dim rowCount As Long
+Dim cntImg As Long
+Dim cntFail As Long
+Dim failList As String
+Dim doParts As Boolean
+Dim doStages As Boolean
+
+' ================= UYGULAMADAN CALISTIRMA (Montaj Editoru) =================
+' Uygulama makroyu calistirmadan once %TEMP%\MontajEditor_is.txt is dosyasini yazar
+' (UTF-16, satir basina ANAHTAR=deger). MACRO bu makronun adi ve EXPIRES gecmemisse
+' makro OTOMATIK modda calisir: pencere ve soru kutusu acmaz, degerleri is dosyasindan alir,
+' mesajlari RESULT dosyasina yazar. Is dosyasi okununca silinir. Elle calistirmada hicbir sey degismez.
+Dim appAuto As Boolean
+Dim appJob As Object
+
+Sub main()
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    AppInit "GorselAktar"
+
+    Dim asmPath As String, active As Object
+    Set active = swApp.ActiveDoc
+    If AppVal("SCOPE", "") <> "file" And Not active Is Nothing Then
+        If active.GetType = swDocASSEMBLY And active.GetPathName <> "" Then asmPath = active.GetPathName
+    End If
+    If asmPath = "" Then asmPath = AppVal("ASM", "")
+    If asmPath = "" Then
+        asmPath = AppText(TR("Montaj (.SLDASM) dosya yolu:"), MACRO_TITLE, GetSetting("SWMacros", "GorselAktar", "Asm", ""), "ASM")
+        asmPath = Trim(Replace(asmPath, Chr(34), ""))
+    End If
+    If asmPath = "" Then Exit Sub
+    If Not fso.FileExists(asmPath) Then
+        AppMsg TR("Montaj bulunamad{i}: ") & asmPath, vbExclamation, MACRO_TITLE
+        Exit Sub
+    End If
+    If Not appAuto Then SaveSetting "SWMacros", "GorselAktar", "Asm", asmPath
+
+    outDir = AppVal("OUT", "")
+    If outDir = "" Then outDir = fso.BuildPath(fso.GetParentFolderName(asmPath), fso.GetBaseName(asmPath) & "_Gorseller")
+    If Not fso.FolderExists(outDir) Then
+        On Error Resume Next
+        fso.CreateFolder outDir
+        On Error GoTo 0
+    End If
+    If Not fso.FolderExists(outDir) Then
+        AppMsg TR("{C}{i}kt{i} klas{o}r{u} olu{s}turulamad{i}: ") & outDir, vbExclamation, MACRO_TITLE
+        Exit Sub
+    End If
+    doParts = (AppVal("PARTS", "1") = "1")
+    doStages = (AppVal("STAGES", "1") = "1")
+
+    Dim errs As Long, warns As Long, asm As Object, wasOpen As Boolean
+    wasOpen = Not (swApp.GetOpenDocumentByName(asmPath) Is Nothing)
+    Set asm = swApp.OpenDoc6(asmPath, swDocASSEMBLY, swOpenDocOptions_Silent, "", errs, warns)
+    If asm Is Nothing Then
+        AppMsg TR("Montaj a{c}{i}lamad{i}: ") & asmPath, vbExclamation, MACRO_TITLE
+        Exit Sub
+    End If
+    swApp.ActivateDoc3 asm.GetTitle, False, 1, errs
+
+    Set seen = CreateObject("Scripting.Dictionary")
+    Set stageMap = CreateObject("Scripting.Dictionary")
+    stageMap.CompareMode = 1
+    Set usedNames = CreateObject("Scripting.Dictionary")
+    usedNames.CompareMode = 1
+    seen.CompareMode = 1
+    Set qty = CreateObject("Scripting.Dictionary")
+    qty.CompareMode = 1
+    rowCount = 0
+    cntImg = 0
+    cntFail = 0
+    failList = ""
+
+    Dim asmName As String, cfgName As String
+    asmName = fso.GetBaseName(asmPath)
+    cfgName = asm.ConfigurationManager.ActiveConfiguration.Name
+
+    ' 1) montaj gorseli
+    Dim img As String
+    img = SaveIso(asm, SafeName(asmName) & ".png")
+    usedNames(SafeName(asmName)) = "asm"
+    AddRow "asm|" & asmPath, img, "assembly", asmPath, cfgName, "", "", PropOf(asm, cfgName, PARTNO_PROPS, asmName), _
+           PropOf(asm, cfgName, DESC_PROPS, ""), "1", PropOf(asm, cfgName, TEMIN_PROPS, "Montaj"), "", "", "0"
+
+    ' 2) patlatma gorunusleri
+    If doStages Then ExportExploded asm, asmName, cfgName
+
+    ' 3) BOM: parca ve alt montajlar
+    swApp.ActivateDoc3 asm.GetTitle, False, 1, errs
+    asm.ShowConfiguration2 cfgName
+    Dim root As Object
+    Set root = asm.ConfigurationManager.ActiveConfiguration.GetRootComponent3(True)
+    If Not root Is Nothing Then Walk root, "", 1, asmName
+    If doParts Then ExportPartImages
+
+    ' 4) manifest
+    Dim mp As String
+    mp = WriteManifest()
+    swApp.ActivateDoc3 asm.GetTitle, False, 1, errs
+    If Not wasOpen Then swApp.CloseDoc asm.GetTitle
+
+    Dim s As String
+    s = cntImg & TR(" g{o}rsel kaydedildi, ") & rowCount & TR(" sat{i}r listeye yaz{i}ld{i}.") & vbCrLf & _
+        TR("Klas{o}r: ") & outDir & vbCrLf & "Liste: " & mp
+    If cntFail > 0 Then s = s & vbCrLf & vbCrLf & cntFail & TR(" g{o}rsel kaydedilemedi:") & vbCrLf & Left(failList, 800)
+    AppMsg s, vbInformation, MACRO_TITLE
+    AppDone "ok", mp
+End Sub
+
+' ---- Patlatma gorunusleri: her konfigurasyonun her patlatmasi ----
+Sub ExportExploded(asm As Object, asmName As String, mainCfg As String)
+    Dim cfgNames As Variant, i As Long, j As Long, views As Variant, stg As String, img As String, nm As String
+    cfgNames = asm.GetConfigurationNames
+    If Not IsArray(cfgNames) Then Exit Sub
+    For i = 0 To UBound(cfgNames)
+        views = Empty
+        On Error Resume Next
+        views = asm.GetExplodedViewNames2(CStr(cfgNames(i)))
+        On Error GoTo 0
+        If IsArray(views) Then
+            asm.ShowConfiguration2 CStr(cfgNames(i))
+            stg = StageOf(CStr(cfgNames(i)))
+            If stg <> "" Then MarkStage asm.ConfigurationManager.ActiveConfiguration.GetRootComponent3(True), stg
+            For j = 0 To UBound(views)
+                If stg <> "" Then
+                    nm = SafeName(asmName) & "_Kademe-" & stg
+                Else
+                    nm = SafeName(asmName) & "_Patlatma"
+                    If CStr(cfgNames(i)) <> mainCfg Then nm = nm & "_" & SafeName(CStr(cfgNames(i)))
+                End If
+                If j > 0 Then nm = nm & "_" & (j + 1)
+                On Error Resume Next
+                asm.ShowExploded2 True, CStr(views(j))
+                On Error GoTo 0
+                img = SaveIso(asm, nm & ".png")
+                On Error Resume Next
+                asm.ShowExploded2 False, CStr(views(j))
+                On Error GoTo 0
+                AddRow "stage|" & cfgNames(i) & "|" & views(j), img, "stage", asm.GetPathName, CStr(cfgNames(i)), stg, "", _
+                       "", CStr(views(j)), "", "", "", "", "0"
+            Next
+        End If
+    Next
+    asm.ShowConfiguration2 mainCfg
+End Sub
+
+' Kademe konfigurasyonunda BOM'da kalan bilesenler o kademeye aittir (OtomatikPatlatma
+' digerlerini o konfigurasyonda BOM disi yapar). Bilesen ilk goruldugu kademeyi alir.
+Sub MarkStage(parent As Object, stg As String)
+    If parent Is Nothing Then Exit Sub
+    Dim kids As Variant, i As Long, c As Object, p As String, cfg As String, key As String
+    kids = parent.GetChildren
+    If Not IsArray(kids) Then Exit Sub
+    For i = 0 To UBound(kids)
+        Set c = kids(i)
+        If CompOk(c) Then
+            p = ""
+            cfg = ""
+            On Error Resume Next
+            p = c.GetPathName
+            cfg = c.ReferencedConfiguration
+            On Error GoTo 0
+            key = LCase(p) & "|" & cfg
+            If Not stageMap.Exists(key) Then
+                stageMap(key) = stg
+            ElseIf CLng(stageMap(key)) > CLng(stg) Then
+                stageMap(key) = stg
+            End If
+            MarkStage c, stg
+        End If
+    Next
+End Sub
+
+Function StageFor(p As String, cfg As String) As String
+    StageFor = ""
+    If stageMap.Exists(LCase(p) & "|" & cfg) Then StageFor = stageMap(LCase(p) & "|" & cfg)
+End Function
+
+' Ayni ad baska bir parcaya verildiyse _2, _3 ... ekler
+Function UniqueName(ByVal nm As String, ByVal key As String) As String
+    Dim n As Long, t As String
+    t = nm
+    n = 1
+    Do While usedNames.Exists(t)
+        If usedNames(t) = key Then Exit Do
+        n = n + 1
+        t = nm & "_" & n
+    Loop
+    usedNames(t) = key
+    UniqueName = t
+End Function
+
+' "<konfig> Patlatma-3" ya da "Patlatma 2-3" -> "3"; kademe degilse ""
+Function StageOf(ByVal cfg As String) As String
+    StageOf = ""
+    Dim k As Long, t As String
+    If InStr(1, cfg, "Patlatma", vbTextCompare) = 0 Then Exit Function
+    k = InStrRev(cfg, "-")
+    If k = 0 Then Exit Function
+    t = Mid(cfg, k + 1)
+    If IsNumeric(t) Then StageOf = CStr(CLng(t))
+End Function
+
+' ---- BOM agaci ----
+Sub Walk(parent As Object, prefix As String, level As Long, parentName As String)
+    Dim kids As Variant, i As Long, c As Object, n As Long, key As String, p As String, cfg As String
+    Dim item As String, isAsm As Boolean
+    kids = parent.GetChildren
+    If Not IsArray(kids) Then Exit Sub
+    n = 0
+    For i = 0 To UBound(kids)
+        Set c = kids(i)
+        If CompOk(c) Then
+            p = ""
+            cfg = ""
+            On Error Resume Next
+            p = c.GetPathName
+            cfg = c.ReferencedConfiguration
+            On Error GoTo 0
+            key = "c|" & LCase(p) & "|" & cfg & "|" & parentName
+            If seen.Exists(key) Then
+                qty(key) = qty(key) + 1
+            Else
+                n = n + 1
+                If prefix = "" Then item = CStr(n) Else item = prefix & "." & n
+                isAsm = (LCase(fso.GetExtensionName(p)) = "sldasm")
+                Dim md As Object, kind As String
+                Set md = Nothing
+                On Error Resume Next
+                Set md = c.GetModelDoc2
+                On Error GoTo 0
+                If isAsm Then kind = "subassembly" Else kind = "part"
+                AddRow key, "", kind, p, cfg, StageFor(p, cfg), item, PropOf(md, cfg, PARTNO_PROPS, fso.GetBaseName(p)), _
+                       PropOf(md, cfg, DESC_PROPS, ""), "?", PropOf(md, cfg, TEMIN_PROPS, ""), MatOf(md, cfg), parentName, CStr(level)
+                qty(key) = 1
+                If isAsm Then Walk c, item, level + 1, fso.GetFileName(p)
+            End If
+        End If
+    Next
+End Sub
+
+Function CompOk(c As Object) As Boolean
+    Dim b As Boolean
+    CompOk = False
+    On Error Resume Next
+    b = False: b = c.IsSuppressed
+    If b Then Exit Function
+    b = False: b = c.ExcludeFromBOM
+    If b Then Exit Function
+    b = False: b = c.IsEnvelope
+    If b Then Exit Function
+    CompOk = True
+End Function
+
+' ---- Parca / alt montaj gorselleri ----
+Sub ExportPartImages()
+    Dim i As Long, f As Variant, p As String, cfg As String, doc As Object, wasOpen As Boolean
+    Dim errs As Long, warns As Long, t As Long, img As String, nm As String, done As Object
+    Set done = CreateObject("Scripting.Dictionary")
+    done.CompareMode = 1
+    For i = 1 To rowCount
+        f = Split(rowText(i), vbTab)
+        If f(1) = "part" Or f(1) = "subassembly" Then
+            p = f(2)
+            cfg = f(3)
+            If done.Exists(LCase(p) & "|" & cfg) Then
+                f(0) = done(LCase(p) & "|" & cfg)
+            ElseIf p <> "" And fso.FileExists(p) Then
+                If LCase(fso.GetExtensionName(p)) = "sldasm" Then t = swDocASSEMBLY Else t = swDocPART
+                wasOpen = Not (swApp.GetOpenDocumentByName(p) Is Nothing)
+                Set doc = Nothing
+                On Error Resume Next
+                Set doc = swApp.OpenDoc6(p, t, swOpenDocOptions_Silent, cfg, errs, warns)
+                On Error GoTo 0
+                If Not doc Is Nothing Then
+                    swApp.ActivateDoc3 doc.GetTitle, False, 1, errs
+                    If cfg <> "" Then doc.ShowConfiguration2 cfg
+                    nm = SafeName(f(6))
+                    If nm = "" Then nm = SafeName(fso.GetBaseName(p))
+                    If cfg <> "" And LCase(cfg) <> "default" And LCase(cfg) <> "varsay" & ChrW(305) & "lan" Then nm = nm & "_" & SafeName(cfg)
+                    nm = UniqueName(nm, LCase(p) & "|" & cfg)
+                    img = SaveIso(doc, nm & ".png")
+                    f(0) = img
+                    done(LCase(p) & "|" & cfg) = img
+                    If Not wasOpen Then swApp.CloseDoc doc.GetTitle
+                Else
+                    cntFail = cntFail + 1
+                    failList = failList & fso.GetFileName(p) & TR(" (a{c}{i}lamad{i})") & vbCrLf
+                End If
+            End If
+            rowText(i) = Join(f, vbTab)
+        End If
+    Next
+End Sub
+
+' Izometrik, ekrana sigdir, PNG kaydet. Donus: dosya adi (klasore gore) ya da ""
+Function SaveIso(doc As Object, fileName As String) As String
+    Dim p As String, errs As Long, warns As Long, ok As Boolean
+    SaveIso = ""
+    p = fso.BuildPath(outDir, fileName)
+    On Error Resume Next
+    doc.ClearSelection2 True
+    doc.ShowNamedView2 "*Isometric", swIsometricView
+    doc.ViewZoomtofit2
+    doc.GraphicsRedraw2
+    ok = False
+    ok = doc.Extension.SaveAs(p, swSaveAsCurrentVersion, swSaveAsOptions_Silent, Nothing, errs, warns)
+    On Error GoTo 0
+    If ok And fso.FileExists(p) Then
+        SaveIso = fileName
+        cntImg = cntImg + 1
+    Else
+        cntFail = cntFail + 1
+        failList = failList & fileName & vbCrLf
+    End If
+End Function
+
+' ---- Ozellikler ----
+' Once konfigurasyon sekmesi, sonra Custom; ilk dolu ozellik. Hicbiri yoksa def.
+Function PropOf(doc As Object, cfg As String, names As String, def As String) As String
+    PropOf = def
+    If doc Is Nothing Then Exit Function
+    Dim arr As Variant, i As Long, v As String, tabs(1) As String, t As Long, cpm As Object
+    arr = Split(TR(names), ";")
+    tabs(0) = cfg
+    tabs(1) = ""
+    On Error Resume Next
+    For t = 0 To 1
+        Set cpm = Nothing
+        Set cpm = doc.Extension.CustomPropertyManager(tabs(t))
+        If Not cpm Is Nothing Then
+            For i = 0 To UBound(arr)
+                v = PropValue(cpm, CStr(arr(i)))
+                If Trim(v) <> "" Then
+                    PropOf = Trim(v)
+                    Exit Function
+                End If
+            Next
+        End If
+    Next
+End Function
+
+Function PropValue(cpm As Object, propName As String) As String
+    Dim valOut As String, resOut As String, wasRes As Boolean
+    PropValue = ""
+    On Error Resume Next
+    cpm.Get5 propName, False, valOut, resOut, wasRes
+    PropValue = resOut
+End Function
+
+Function MatOf(doc As Object, cfg As String) As String
+    MatOf = PropOf(doc, cfg, MAT_PROPS, "")
+    If MatOf <> "" Or doc Is Nothing Then Exit Function
+    Dim dbOut As String
+    On Error Resume Next
+    If doc.GetType = swDocPART Then MatOf = Trim(doc.GetMaterialPropertyName2(cfg, dbOut))
+End Function
+
+' ---- Manifest ----
+Sub AddRow(key As String, img As String, kind As String, model As String, cfg As String, stage As String, item As String, _
+           partNo As String, desc As String, q As String, temin As String, mat As String, parent As String, level As String)
+    rowCount = rowCount + 1
+    ReDim Preserve rowKeys(1 To rowCount)
+    ReDim Preserve rowText(1 To rowCount)
+    rowKeys(rowCount) = key
+    rowText(rowCount) = Clean(img) & vbTab & kind & vbTab & Clean(model) & vbTab & Clean(cfg) & vbTab & stage & vbTab & _
+                        item & vbTab & Clean(partNo) & vbTab & Clean(desc) & vbTab & q & vbTab & Clean(temin) & vbTab & _
+                        Clean(mat) & vbTab & Clean(parent) & vbTab & level
+    seen(key) = rowCount
+End Sub
+
+Function Clean(ByVal s As String) As String
+    Clean = Replace(Replace(Replace(s, vbTab, " "), vbCr, " "), vbLf, " ")
+End Function
+
+Function WriteManifest() As String
+    Dim p As String, ts As Object, i As Long, f As Variant
+    p = fso.BuildPath(outDir, "manifest.tsv")
+    WriteManifest = p
+    On Error Resume Next
+    Set ts = fso.CreateTextFile(p, True, True)
+    If ts Is Nothing Then
+        WriteManifest = TR("(yaz{i}lamad{i})")
+        Exit Function
+    End If
+    ts.WriteLine "image" & vbTab & "kind" & vbTab & "model" & vbTab & "config" & vbTab & "stage" & vbTab & "item" & vbTab & _
+                 "part_no" & vbTab & "description" & vbTab & "qty" & vbTab & "temin" & vbTab & "material" & vbTab & "parent" & vbTab & "level"
+    For i = 1 To rowCount
+        f = Split(rowText(i), vbTab)
+        If f(8) = "?" Then f(8) = CStr(qty(rowKeys(i)))
+        ts.WriteLine Join(f, vbTab)
+    Next
+    ts.Close
+End Function
+
+' Dosya adinda kullanilamayan karakterleri "_" yapar
+Function SafeName(ByVal s As String) As String
+    Dim bad As Variant, i As Long
+    bad = Array("\", "/", ":", "*", "?", """", "<", ">", "|", vbTab)
+    For i = 0 To UBound(bad)
+        s = Replace(s, bad(i), "_")
+    Next
+    SafeName = Trim(s)
+End Function
+
+Function TR(ByVal s As String) As String
+    s = Replace(s, "{g}", ChrW(287)): s = Replace(s, "{G}", ChrW(286))
+    s = Replace(s, "{i}", ChrW(305)): s = Replace(s, "{I}", ChrW(304))
+    s = Replace(s, "{s}", ChrW(351)): s = Replace(s, "{S}", ChrW(350))
+    s = Replace(s, "{c}", ChrW(231)): s = Replace(s, "{C}", ChrW(199))
+    s = Replace(s, "{o}", ChrW(246)): s = Replace(s, "{O}", ChrW(214))
+    s = Replace(s, "{u}", ChrW(252)): s = Replace(s, "{U}", ChrW(220))
+    s = Replace(s, "{>}", ChrW(8594))
+    TR = s
+End Function
+
+
+Sub AppInit(ByVal macroName As String)
+    appAuto = False
+    Set appJob = CreateObject("Scripting.Dictionary")
+    appJob.CompareMode = 1
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object, ln As String, k As Long
+    Set f = CreateObject("Scripting.FileSystemObject")
+    p = f.BuildPath(Environ("TEMP"), "MontajEditor_is.txt")
+    If Not f.FileExists(p) Then Exit Sub
+    Set ts = f.OpenTextFile(p, 1, False, -1)
+    If ts Is Nothing Then Exit Sub
+    Do While Not ts.AtEndOfStream
+        ln = ts.ReadLine
+        k = InStr(ln, "=")
+        If k > 1 Then appJob(Trim(Left(ln, k - 1))) = Mid(ln, k + 1)
+    Loop
+    ts.Close
+    If StrComp(AppVal("MACRO", ""), macroName, vbTextCompare) <> 0 Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    f.DeleteFile p, True
+    If Format(Now, "yyyymmddhhnnss") > AppVal("EXPIRES", "0") Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    appAuto = True
+    AppWrite "status=started", False
+End Sub
+
+' Is dosyasindaki deger (yoksa varsayilan)
+Function AppVal(ByVal k As String, ByVal def As String) As String
+    AppVal = def
+    If appJob Is Nothing Then Exit Function
+    If appJob.Exists(k) Then AppVal = appJob(k)
+End Function
+
+' Sonuc dosyasina satir ekler (UTF-16)
+Sub AppWrite(ByVal s As String, ByVal append As Boolean)
+    If Not appAuto Then Exit Sub
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object
+    p = AppVal("RESULT", "")
+    If p = "" Then Exit Sub
+    Set f = CreateObject("Scripting.FileSystemObject")
+    If append And f.FileExists(p) Then
+        Set ts = f.OpenTextFile(p, 8, True, -1)
+    Else
+        Set ts = f.CreateTextFile(p, True, True)
+    End If
+    If ts Is Nothing Then Exit Sub
+    ts.WriteLine s
+    ts.Close
+End Sub
+
+' MsgBox yerine. Otomatik modda mesaj sonuca yazilir ve autoAns doner.
+Function AppMsg(ByVal prompt As String, Optional ByVal buttons As Long = 0, Optional ByVal title As String = "", Optional ByVal autoAns As Long = 1) As Long
+    If appAuto Then
+        AppWrite "msg=" & Replace(Replace(prompt, vbCrLf, "\n"), vbLf, "\n"), True
+        AppMsg = autoAns
+    Else
+        AppMsg = MsgBox(prompt, buttons, title)
+    End If
+End Function
+
+' InputBox yerine. Otomatik modda is dosyasindaki key degeri doner.
+Function AppText(ByVal prompt As String, ByVal title As String, ByVal def As String, ByVal key As String) As String
+    If appAuto Then
+        AppText = AppVal(key, def)
+    Else
+        AppText = InputBox(prompt, title, def)
+    End If
+End Function
+
+' Is dosyasindaki OPT.<ANAHTAR>=deger satirlarini ayar sozlugune yazar
+Sub AppOverlay(o As Object)
+    If Not appAuto Then Exit Sub
+    Dim k As Variant
+    For Each k In appJob.Keys
+        If UCase(Left(CStr(k), 4)) = "OPT." Then o(UCase(Mid(CStr(k), 5))) = appJob(k)
+    Next
+End Sub
+
+' Makro sonu: durum ve rapor dosyasi
+Sub AppDone(ByVal status As String, Optional ByVal report As String = "")
+    If report <> "" Then AppWrite "report=" & report, True
+    AppWrite "status=" & status, True
+End Sub
+
+' Evet/Hayir sorusunun otomatik cevabi: is dosyasinda key = yesValue ise Evet, degilse Hayir
+Function AppYN(ByVal key As String, ByVal yesValue As String, ByVal def As String) As Long
+    If StrComp(AppVal(key, def), yesValue, vbTextCompare) = 0 Then AppYN = vbYes Else AppYN = vbNo
+End Function

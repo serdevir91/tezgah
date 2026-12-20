@@ -1,0 +1,442 @@
+' MalzemeAta.swb
+' Malzemesi atanmamis parcalara, listeden sectigin malzemeyi atar.
+'   - Liste: SolidWorks'te tanimli TUM malzeme kutuphaneleri (SOLIDWORKS Materials,
+'     custom materials ve Secenekler > Dosya Konumlari > Malzeme Veritabanlari'ndaki digerleri).
+'   - Secim penceresi: aranabilir liste (ust kutuya yazarak filtrele, satiri sec, OK).
+'     Pencere acilmazsa metinle arama + numara secme kullanilir.
+'   - Sadece malzemesi BOS olan konfigurasyonlara atar. Malzemesi olanlara dokunmaz.
+'   - Tum konfigurasyonlara bakar (turetilmis ve sac acinim dahil).
+' Calistirma: Tools > Macro > Run > dosya turu *.swb > bu dosyayi sec.
+'   Acik bir parca varsa: Evet = sadece o, Hayir = klasor sec (alt klasorler dahil).
+' PDM kasasinda dosyalar once check-out edilmeli, yoksa kaydedilemez (salt okunur).
+
+Option Explicit
+
+Const swDocPART As Long = 1
+Const swOpenDocOptions_Silent As Long = 1
+Const swSaveAsOptions_Silent As Long = 1
+
+Dim swApp As Object
+Dim fso As Object
+
+' Malzeme listesi
+Dim matCount As Long
+Dim matName() As String
+Dim matCat() As String
+Dim matDb() As String
+Dim matDbPath() As String
+
+' Secilen malzeme
+Dim selName As String
+Dim selDb As String
+Dim selDbPath As String
+
+' Rapor
+Dim okCount As Long
+Dim assignedList As String
+Dim skipCount As Long
+Dim failList As String
+
+' ================= UYGULAMADAN CALISTIRMA (Montaj Editoru) =================
+' Uygulama makroyu calistirmadan once %TEMP%\MontajEditor_is.txt is dosyasini yazar
+' (UTF-16, satir basina ANAHTAR=deger). MACRO bu makronun adi ve EXPIRES gecmemisse
+' makro OTOMATIK modda calisir: pencere ve soru kutusu acmaz, degerleri is dosyasindan alir,
+' mesajlari RESULT dosyasina yazar. Is dosyasi okununca silinir. Elle calistirmada hicbir sey degismez.
+Dim appAuto As Boolean
+Dim appJob As Object
+
+Sub main()
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    AppInit "MalzemeAta"
+
+    ' --- Hangi parcalar? ---
+    Dim useActive As Boolean, folder As String
+    Dim active As Object
+    Set active = swApp.ActiveDoc
+    If Not active Is Nothing Then
+        If active.GetType = swDocPART And active.GetPathName <> "" Then
+            Dim ans As VbMsgBoxResult
+            ans = AppMsg("Acik parca icin malzeme atansin mi?" & vbCrLf & active.GetTitle & vbCrLf & vbCrLf & _
+                         "Evet = sadece bu parca" & vbCrLf & "Hayir = klasor sec", vbYesNoCancel, "Malzeme Ata", AppYN("SCOPE", "active", "folder"))
+            If ans = vbCancel Then Exit Sub
+            useActive = (ans = vbYes)
+        End If
+    End If
+    If Not useActive Then
+        folder = AppText("Klasor yolu (alt klasorler dahil):", "Malzeme Ata", "", "FOLDER")
+        If folder = "" Then Exit Sub
+        If Not fso.FolderExists(folder) Then
+            AppMsg "Klasor bulunamadi: " & folder
+            Exit Sub
+        End If
+    End If
+
+    ' --- Malzeme listesi ve secim ---
+    LoadMaterials
+    If matCount = 0 Then
+        AppMsg "Malzeme kutuphanesi okunamadi." & vbCrLf & _
+               "Secenekler > Dosya Konumlari > Malzeme Veritabanlari yolunu kontrol et."
+        Exit Sub
+    End If
+    If Not PickMaterial() Then Exit Sub
+
+    If AppMsg("Secilen malzeme: " & selName & vbCrLf & "Kutuphane: " & selDb & vbCrLf & vbCrLf & _
+              "Malzemesi BOS olan tum parca/konfigurasyonlara atanacak. Devam?", vbOKCancel, "Malzeme Ata") = vbCancel Then Exit Sub
+
+    ' --- Uygula ---
+    okCount = 0
+    skipCount = 0
+    assignedList = ""
+    failList = ""
+    If useActive Then
+        ProcessDoc active, active.GetPathName, fso.GetFileName(active.GetPathName), False
+    Else
+        ProcessFolder fso.GetFolder(folder)
+    End If
+
+    Dim msg As String
+    msg = okCount & " parcaya " & selName & " atandi." & vbCrLf & _
+          skipCount & " parcada zaten malzeme vardi (dokunulmadi)."
+    If assignedList <> "" Then msg = msg & vbCrLf & vbCrLf & "Atanan:" & vbCrLf & assignedList
+    If failList <> "" Then msg = msg & vbCrLf & vbCrLf & "Hata / kaydedilemeyen:" & vbCrLf & failList
+    AppMsg msg, , "Malzeme Ata"
+    AppDone "ok"
+End Sub
+
+' ================= Malzeme listesi =================
+Sub LoadMaterials()
+    matCount = 0
+    Dim dbs As Variant, i As Long
+    dbs = swApp.GetMaterialDatabases
+    If Not IsArray(dbs) Then Exit Sub
+    For i = 0 To UBound(dbs)
+        If fso.FileExists(CStr(dbs(i))) Then ReadSldmat CStr(dbs(i))
+    Next
+End Sub
+
+Sub ReadSldmat(path As String)
+    On Error GoTo Skip
+    Dim xml As Object, mats As Object, j As Long
+    Dim nm As Variant, cat As String, dbName As String
+    Set xml = CreateObject("MSXML2.DOMDocument.6.0")
+    xml.async = False
+    xml.validateOnParse = False
+    xml.resolveExternals = False
+    If Not xml.Load(path) Then Exit Sub
+    dbName = fso.GetBaseName(path)
+    Set mats = xml.getElementsByTagName("material")
+    For j = 0 To mats.Length - 1
+        nm = mats.Item(j).getAttribute("name")
+        If Not IsNull(nm) Then
+            cat = ""
+            On Error Resume Next
+            cat = mats.Item(j).parentNode.getAttribute("name")
+            On Error GoTo Skip
+            AddMaterial CStr(nm), cat, dbName, path
+        End If
+    Next
+Skip:
+End Sub
+
+Sub AddMaterial(nm As String, cat As String, db As String, dbPath As String)
+    matCount = matCount + 1
+    ReDim Preserve matName(1 To matCount)
+    ReDim Preserve matCat(1 To matCount)
+    ReDim Preserve matDb(1 To matCount)
+    ReDim Preserve matDbPath(1 To matCount)
+    matName(matCount) = nm
+    matCat(matCount) = cat
+    matDb(matCount) = db
+    matDbPath(matCount) = dbPath
+End Sub
+
+' ================= Secim =================
+Function PickMaterial() As Boolean
+    PickMaterial = False
+    Dim idx As Long
+    If appAuto Then
+        idx = FindMaterial(AppVal("MATERIAL", ""), AppVal("DB", ""))
+        If idx = 0 Then
+            AppMsg "Malzeme bulunamadi: " & AppVal("MATERIAL", "")
+            Exit Function
+        End If
+    Else
+        idx = PickWithGrid()
+    End If
+    If idx = 0 Then
+        If AppMsg("Listeden secim yapilmadi." & vbCrLf & vbCrLf & _
+                  "Malzemeyi adiyla aramak ister misin?" & vbCrLf & "(Hayir = makroyu durdur)", vbYesNo, "Malzeme Ata") = vbNo Then Exit Function
+        idx = PickWithSearch()
+    End If
+    If idx = 0 Then Exit Function
+    selName = matName(idx)
+    selDb = matDb(idx)
+    selDbPath = matDbPath(idx)
+    PickMaterial = True
+End Function
+
+' Otomatik mod: malzemeyi adiyla bul (kutuphane verilmisse o kutuphanede). 0 = yok.
+Function FindMaterial(ByVal nm As String, ByVal db As String) As Long
+    Dim i As Long
+    FindMaterial = 0
+    If nm = "" Then Exit Function
+    For i = 1 To matCount
+        If StrComp(matName(i), nm, vbTextCompare) = 0 Then
+            If db = "" Or StrComp(matDb(i), db, vbTextCompare) = 0 Then
+                FindMaterial = i
+                Exit Function
+            End If
+        End If
+    Next
+End Function
+
+' Aranabilir liste penceresi (Windows PowerShell Out-GridView). Secilen satirin numarasini dondurur, 0 = yok.
+Function PickWithGrid() As Long
+    On Error GoTo Fail
+    PickWithGrid = 0
+    Dim tmp As String, csvPath As String, outPath As String
+    tmp = Environ("TEMP")
+    csvPath = fso.BuildPath(tmp, "sw_malzeme_listesi.csv")
+    outPath = fso.BuildPath(tmp, "sw_malzeme_secim.txt")
+    If fso.FileExists(outPath) Then fso.DeleteFile outPath, True
+
+    ' CSV (UTF-8): No;Malzeme;Kategori;Kutuphane
+    Dim st As Object, i As Long
+    Set st = CreateObject("ADODB.Stream")
+    st.Type = 2
+    st.Charset = "utf-8"
+    st.Open
+    st.WriteText "No;Malzeme;Kategori;Kutuphane" & vbCrLf
+    For i = 1 To matCount
+        st.WriteText i & ";" & Csv(matName(i)) & ";" & Csv(matCat(i)) & ";" & Csv(matDb(i)) & vbCrLf
+    Next
+    st.SaveToFile csvPath, 2
+    st.Close
+
+    Dim cmd As String
+    cmd = "powershell.exe -NoProfile -STA -Command ""Import-Csv -LiteralPath '" & csvPath & "' -Delimiter ';' -Encoding UTF8 " & _
+          "| Out-GridView -Title 'Malzeme sec (ustteki kutuya yazarak ara)' -OutputMode Single " & _
+          "| ForEach-Object { $_.No } | Out-File -LiteralPath '" & outPath & "' -Encoding ascii"""
+    CreateObject("WScript.Shell").Run cmd, 0, True
+
+    If fso.FileExists(outPath) Then
+        Dim ts As Object, s As String
+        Set ts = fso.OpenTextFile(outPath, 1)
+        If Not ts.AtEndOfStream Then s = Trim(ts.ReadLine)
+        ts.Close
+        If IsNumeric(s) Then
+            If CLng(s) >= 1 And CLng(s) <= matCount Then PickWithGrid = CLng(s)
+        End If
+    End If
+    Exit Function
+Fail:
+    PickWithGrid = 0
+End Function
+
+Function Csv(s As String) As String
+    Csv = """" & Replace(s, """", """""") & """"
+End Function
+
+' Yedek secim: ad parcasiyla ara, numara yaz.
+Function PickWithSearch() As Long
+    PickWithSearch = 0
+    Dim q As String, hits() As Long, n As Long, i As Long, lst As String, pick As String
+    Do
+        q = Trim(InputBox("Malzeme adinin bir kismini yaz (ornek: 304, S235, 1045, alumin):", "Malzeme Ara"))
+        If q = "" Then Exit Function
+        n = 0
+        ReDim hits(1 To matCount)
+        For i = 1 To matCount
+            If InStr(1, matName(i), q, vbTextCompare) > 0 Or InStr(1, matCat(i), q, vbTextCompare) > 0 Then
+                n = n + 1
+                hits(n) = i
+            End If
+        Next
+        If n = 0 Then
+            AppMsg "Eslesen malzeme yok: " & q
+        ElseIf n > 15 Then
+            AppMsg n & " eslesme var. Aramayi daralt (daha fazla harf yaz)."
+        Else
+            lst = ""
+            For i = 1 To n
+                lst = lst & i & ") " & Left(matName(hits(i)), 40) & "  [" & Left(matDb(hits(i)), 20) & "]" & vbCrLf
+            Next
+            pick = Trim(InputBox(lst & vbCrLf & "Numara yaz (bos = yeniden ara):", "Malzeme Sec"))
+            If IsNumeric(pick) Then
+                If CLng(pick) >= 1 And CLng(pick) <= n Then
+                    PickWithSearch = hits(CLng(pick))
+                    Exit Function
+                End If
+            End If
+        End If
+    Loop
+End Function
+
+' ================= Atama =================
+Sub ProcessFolder(fld As Object)
+    Dim f As Object
+    For Each f In fld.Files
+        If LCase(fso.GetExtensionName(f.Name)) = "sldprt" And Left(f.Name, 2) <> "~$" Then
+            ProcessFile f.Path, f.Name
+        End If
+    Next
+    Dim sf As Object
+    For Each sf In fld.SubFolders
+        ProcessFolder sf
+    Next
+End Sub
+
+Sub ProcessFile(path As String, fileName As String)
+    Dim errs As Long, warns As Long, doc As Object, wasOpen As Boolean
+    wasOpen = Not (swApp.GetOpenDocumentByName(path) Is Nothing)
+    Set doc = swApp.OpenDoc6(path, swDocPART, swOpenDocOptions_Silent, "", errs, warns)
+    If doc Is Nothing Then
+        failList = failList & fileName & " (acilamadi)" & vbCrLf
+        Exit Sub
+    End If
+    ProcessDoc doc, path, fileName, Not wasOpen
+End Sub
+
+Sub ProcessDoc(doc As Object, path As String, fileName As String, closeAfter As Boolean)
+    Dim cfgs As Variant, i As Long, db As String, changed As String, bad As String
+    cfgs = doc.GetConfigurationNames
+    If IsArray(cfgs) Then
+        For i = 0 To UBound(cfgs)
+            db = ""
+            If Trim(doc.GetMaterialPropertyName2(cfgs(i), db)) = "" Then
+                If SetMaterial(doc, CStr(cfgs(i))) Then
+                    changed = changed & " " & cfgs(i)
+                Else
+                    bad = bad & " " & cfgs(i)
+                End If
+            End If
+        Next
+    End If
+
+    If changed = "" And bad = "" Then
+        skipCount = skipCount + 1
+    Else
+        If bad <> "" Then failList = failList & fileName & " (atanamadi:" & bad & ")" & vbCrLf
+        If changed <> "" Then
+            Dim errs As Long, warns As Long
+            doc.ForceRebuild3 False
+            If doc.Save3(swSaveAsOptions_Silent, errs, warns) Then
+                okCount = okCount + 1
+                assignedList = assignedList & fileName & " [" & Trim(changed) & "]" & vbCrLf
+            Else
+                failList = failList & fileName & " (kaydedilemedi, check-out?)" & vbCrLf
+            End If
+        End If
+    End If
+    If closeAfter Then swApp.CloseDoc doc.GetTitle
+End Sub
+
+' Kutuphane adi ile atar; olmazsa kutuphanenin tam yolu ile dener. Geri okuyarak dogrular.
+Function SetMaterial(doc As Object, cfg As String) As Boolean
+    Dim db As String
+    doc.SetMaterialPropertyName2 cfg, selDb, selName
+    db = ""
+    If Trim(doc.GetMaterialPropertyName2(cfg, db)) <> "" Then
+        SetMaterial = True
+        Exit Function
+    End If
+    doc.SetMaterialPropertyName2 cfg, selDbPath, selName
+    db = ""
+    SetMaterial = (Trim(doc.GetMaterialPropertyName2(cfg, db)) <> "")
+End Function
+
+
+Sub AppInit(ByVal macroName As String)
+    appAuto = False
+    Set appJob = CreateObject("Scripting.Dictionary")
+    appJob.CompareMode = 1
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object, ln As String, k As Long
+    Set f = CreateObject("Scripting.FileSystemObject")
+    p = f.BuildPath(Environ("TEMP"), "MontajEditor_is.txt")
+    If Not f.FileExists(p) Then Exit Sub
+    Set ts = f.OpenTextFile(p, 1, False, -1)
+    If ts Is Nothing Then Exit Sub
+    Do While Not ts.AtEndOfStream
+        ln = ts.ReadLine
+        k = InStr(ln, "=")
+        If k > 1 Then appJob(Trim(Left(ln, k - 1))) = Mid(ln, k + 1)
+    Loop
+    ts.Close
+    If StrComp(AppVal("MACRO", ""), macroName, vbTextCompare) <> 0 Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    f.DeleteFile p, True
+    If Format(Now, "yyyymmddhhnnss") > AppVal("EXPIRES", "0") Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    appAuto = True
+    AppWrite "status=started", False
+End Sub
+
+' Is dosyasindaki deger (yoksa varsayilan)
+Function AppVal(ByVal k As String, ByVal def As String) As String
+    AppVal = def
+    If appJob Is Nothing Then Exit Function
+    If appJob.Exists(k) Then AppVal = appJob(k)
+End Function
+
+' Sonuc dosyasina satir ekler (UTF-16)
+Sub AppWrite(ByVal s As String, ByVal append As Boolean)
+    If Not appAuto Then Exit Sub
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object
+    p = AppVal("RESULT", "")
+    If p = "" Then Exit Sub
+    Set f = CreateObject("Scripting.FileSystemObject")
+    If append And f.FileExists(p) Then
+        Set ts = f.OpenTextFile(p, 8, True, -1)
+    Else
+        Set ts = f.CreateTextFile(p, True, True)
+    End If
+    If ts Is Nothing Then Exit Sub
+    ts.WriteLine s
+    ts.Close
+End Sub
+
+' MsgBox yerine. Otomatik modda mesaj sonuca yazilir ve autoAns doner.
+Function AppMsg(ByVal prompt As String, Optional ByVal buttons As Long = 0, Optional ByVal title As String = "", Optional ByVal autoAns As Long = 1) As Long
+    If appAuto Then
+        AppWrite "msg=" & Replace(Replace(prompt, vbCrLf, "\n"), vbLf, "\n"), True
+        AppMsg = autoAns
+    Else
+        AppMsg = MsgBox(prompt, buttons, title)
+    End If
+End Function
+
+' InputBox yerine. Otomatik modda is dosyasindaki key degeri doner.
+Function AppText(ByVal prompt As String, ByVal title As String, ByVal def As String, ByVal key As String) As String
+    If appAuto Then
+        AppText = AppVal(key, def)
+    Else
+        AppText = InputBox(prompt, title, def)
+    End If
+End Function
+
+' Is dosyasindaki OPT.<ANAHTAR>=deger satirlarini ayar sozlugune yazar
+Sub AppOverlay(o As Object)
+    If Not appAuto Then Exit Sub
+    Dim k As Variant
+    For Each k In appJob.Keys
+        If UCase(Left(CStr(k), 4)) = "OPT." Then o(UCase(Mid(CStr(k), 5))) = appJob(k)
+    Next
+End Sub
+
+' Makro sonu: durum ve rapor dosyasi
+Sub AppDone(ByVal status As String, Optional ByVal report As String = "")
+    If report <> "" Then AppWrite "report=" & report, True
+    AppWrite "status=" & status, True
+End Sub
+
+' Evet/Hayir sorusunun otomatik cevabi: is dosyasinda key = yesValue ise Evet, degilse Hayir
+Function AppYN(ByVal key As String, ByVal yesValue As String, ByVal def As String) As Long
+    If StrComp(AppVal(key, def), yesValue, vbTextCompare) = 0 Then AppYN = vbYes Else AppYN = vbNo
+End Function

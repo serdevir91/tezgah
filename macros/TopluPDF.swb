@@ -1,0 +1,245 @@
+' TopluPDF.swb
+' Teknik resimleri (.SLDDRW) PDF'e cevirir; PDF resmin yanina <resim adi>.pdf olarak kaydedilir.
+' Tum sayfalar tek PDF'te.
+' Calistirma: Tools > Macro > Run > dosya turu *.swb > bu dosyayi sec.
+'   Acik bir teknik resim varsa: Evet = sadece o, Hayir = klasor sec (alt klasorler dahil).
+
+Option Explicit
+
+' True: PDF resimden yeniyse atlar (degismeyen resimleri tekrar cevirmez)
+Const SKIP_UP_TO_DATE As Boolean = True
+' Bos = PDF resmin yanina. Dolu = tum PDF'ler bu klasore (ornek: "C:\PDF")
+Const PDF_FOLDER As String = ""
+
+Const swDocDRAWING As Long = 3
+Const swOpenDocOptions_Silent As Long = 1
+Const swOpenDocOptions_ReadOnly As Long = 2
+Const swSaveAsCurrentVersion As Long = 0
+Const swSaveAsOptions_Silent As Long = 1
+Const swExportPdfData As Long = 1
+Const swExportData_ExportSpecifiedSheets As Long = 3
+
+Dim swApp As Object
+Dim fso As Object
+Dim okCount As Long
+Dim logText As String
+
+' ================= UYGULAMADAN CALISTIRMA (Montaj Editoru) =================
+' Uygulama makroyu calistirmadan once %TEMP%\MontajEditor_is.txt is dosyasini yazar
+' (UTF-16, satir basina ANAHTAR=deger). MACRO bu makronun adi ve EXPIRES gecmemisse
+' makro OTOMATIK modda calisir: pencere ve soru kutusu acmaz, degerleri is dosyasindan alir,
+' mesajlari RESULT dosyasina yazar. Is dosyasi okununca silinir. Elle calistirmada hicbir sey degismez.
+Dim appAuto As Boolean
+Dim appJob As Object
+
+Sub main()
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    AppInit "TopluPDF"
+    okCount = 0
+    logText = ""
+
+    If PDF_FOLDER <> "" Then
+        If Not fso.FolderExists(PDF_FOLDER) Then
+            AppMsg "PDF klasoru bulunamadi: " & PDF_FOLDER
+            Exit Sub
+        End If
+    End If
+
+    Dim active As Object
+    Set active = swApp.ActiveDoc
+    If Not active Is Nothing Then
+        If active.GetType = swDocDRAWING And active.GetPathName <> "" Then
+            Dim ans As VbMsgBoxResult
+            ans = AppMsg("Acik teknik resim PDF'e cevrilsin mi?" & vbCrLf & active.GetTitle & vbCrLf & vbCrLf & _
+                         "Evet = sadece bu resim" & vbCrLf & "Hayir = klasor sec", vbYesNoCancel, "Toplu PDF", AppYN("SCOPE", "active", "folder"))
+            If ans = vbCancel Then Exit Sub
+            If ans = vbYes Then
+                LogResult active.GetPathName, ExportPdf(active, active.GetPathName, False)
+                AppMsg logText, , "Toplu PDF"
+                AppDone "ok"
+                Exit Sub
+            End If
+        End If
+    End If
+
+    Dim folder As String
+    folder = AppText("Teknik resim klasoru (alt klasorler dahil):", "Toplu PDF", "", "FOLDER")
+    If folder = "" Then Exit Sub
+    If Not fso.FolderExists(folder) Then
+        AppMsg "Klasor bulunamadi: " & folder
+        Exit Sub
+    End If
+    ProcessFolder fso.GetFolder(folder)
+
+    AppMsg okCount & " PDF olusturuldu." & vbCrLf & vbCrLf & logText, , "Toplu PDF"
+    AppDone "ok"
+End Sub
+
+Sub ProcessFolder(fld As Object)
+    Dim f As Object
+    For Each f In fld.Files
+        If LCase(fso.GetExtensionName(f.Name)) = "slddrw" And Left(f.Name, 2) <> "~$" Then
+            LogResult f.Path, ConvertFile(f.Path)
+        End If
+    Next
+    Dim sf As Object
+    For Each sf In fld.SubFolders
+        ProcessFolder sf
+    Next
+End Sub
+
+Sub LogResult(path As String, result As String)
+    If result = "OK" Then okCount = okCount + 1
+    logText = logText & fso.GetFileName(path) & ": " & result & vbCrLf
+End Sub
+
+Function PdfPathFor(drwPath As String) As String
+    Dim outDir As String
+    outDir = PDF_FOLDER
+    If outDir = "" Then outDir = fso.GetParentFolderName(drwPath)
+    PdfPathFor = fso.BuildPath(outDir, fso.GetBaseName(drwPath) & ".pdf")
+End Function
+
+Function ConvertFile(drwPath As String) As String
+    Dim pdfPath As String
+    pdfPath = PdfPathFor(drwPath)
+    If SKIP_UP_TO_DATE And fso.FileExists(pdfPath) Then
+        If fso.GetFile(pdfPath).DateLastModified >= fso.GetFile(drwPath).DateLastModified Then
+            ConvertFile = "atlandi (PDF guncel)"
+            Exit Function
+        End If
+    End If
+
+    Dim wasOpen As Boolean
+    wasOpen = Not (swApp.GetOpenDocumentByName(drwPath) Is Nothing)
+
+    Dim errs As Long, warns As Long, drw As Object
+    Set drw = swApp.OpenDoc6(drwPath, swDocDRAWING, swOpenDocOptions_Silent Or swOpenDocOptions_ReadOnly, "", errs, warns)
+    If drw Is Nothing Then
+        ConvertFile = "acilamadi"
+        Exit Function
+    End If
+    ConvertFile = ExportPdf(drw, drwPath, Not wasOpen)
+End Function
+
+Function ExportPdf(drw As Object, drwPath As String, closeAfter As Boolean) As String
+    On Error GoTo Failed
+    Dim pdfPath As String, errs As Long, warns As Long
+    pdfPath = PdfPathFor(drwPath)
+
+    Dim pdfData As Object
+    Set pdfData = swApp.GetExportFileData(swExportPdfData)
+    If Not pdfData Is Nothing Then
+        pdfData.SetSheets swExportData_ExportSpecifiedSheets, drw.GetSheetNames
+    End If
+
+    If drw.Extension.SaveAs(pdfPath, swSaveAsCurrentVersion, swSaveAsOptions_Silent, pdfData, errs, warns) Then
+        ExportPdf = "OK"
+    Else
+        ExportPdf = "PDF kaydedilemedi (hata " & errs & ")"
+    End If
+    GoTo Done
+
+Failed:
+    ExportPdf = "hata: " & Err.Description
+    Resume Done
+Done:
+    On Error Resume Next
+    If closeAfter Then swApp.CloseDoc drw.GetPathName
+End Function
+
+
+Sub AppInit(ByVal macroName As String)
+    appAuto = False
+    Set appJob = CreateObject("Scripting.Dictionary")
+    appJob.CompareMode = 1
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object, ln As String, k As Long
+    Set f = CreateObject("Scripting.FileSystemObject")
+    p = f.BuildPath(Environ("TEMP"), "MontajEditor_is.txt")
+    If Not f.FileExists(p) Then Exit Sub
+    Set ts = f.OpenTextFile(p, 1, False, -1)
+    If ts Is Nothing Then Exit Sub
+    Do While Not ts.AtEndOfStream
+        ln = ts.ReadLine
+        k = InStr(ln, "=")
+        If k > 1 Then appJob(Trim(Left(ln, k - 1))) = Mid(ln, k + 1)
+    Loop
+    ts.Close
+    If StrComp(AppVal("MACRO", ""), macroName, vbTextCompare) <> 0 Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    f.DeleteFile p, True
+    If Format(Now, "yyyymmddhhnnss") > AppVal("EXPIRES", "0") Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    appAuto = True
+    AppWrite "status=started", False
+End Sub
+
+' Is dosyasindaki deger (yoksa varsayilan)
+Function AppVal(ByVal k As String, ByVal def As String) As String
+    AppVal = def
+    If appJob Is Nothing Then Exit Function
+    If appJob.Exists(k) Then AppVal = appJob(k)
+End Function
+
+' Sonuc dosyasina satir ekler (UTF-16)
+Sub AppWrite(ByVal s As String, ByVal append As Boolean)
+    If Not appAuto Then Exit Sub
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object
+    p = AppVal("RESULT", "")
+    If p = "" Then Exit Sub
+    Set f = CreateObject("Scripting.FileSystemObject")
+    If append And f.FileExists(p) Then
+        Set ts = f.OpenTextFile(p, 8, True, -1)
+    Else
+        Set ts = f.CreateTextFile(p, True, True)
+    End If
+    If ts Is Nothing Then Exit Sub
+    ts.WriteLine s
+    ts.Close
+End Sub
+
+' MsgBox yerine. Otomatik modda mesaj sonuca yazilir ve autoAns doner.
+Function AppMsg(ByVal prompt As String, Optional ByVal buttons As Long = 0, Optional ByVal title As String = "", Optional ByVal autoAns As Long = 1) As Long
+    If appAuto Then
+        AppWrite "msg=" & Replace(Replace(prompt, vbCrLf, "\n"), vbLf, "\n"), True
+        AppMsg = autoAns
+    Else
+        AppMsg = MsgBox(prompt, buttons, title)
+    End If
+End Function
+
+' InputBox yerine. Otomatik modda is dosyasindaki key degeri doner.
+Function AppText(ByVal prompt As String, ByVal title As String, ByVal def As String, ByVal key As String) As String
+    If appAuto Then
+        AppText = AppVal(key, def)
+    Else
+        AppText = InputBox(prompt, title, def)
+    End If
+End Function
+
+' Is dosyasindaki OPT.<ANAHTAR>=deger satirlarini ayar sozlugune yazar
+Sub AppOverlay(o As Object)
+    If Not appAuto Then Exit Sub
+    Dim k As Variant
+    For Each k In appJob.Keys
+        If UCase(Left(CStr(k), 4)) = "OPT." Then o(UCase(Mid(CStr(k), 5))) = appJob(k)
+    Next
+End Sub
+
+' Makro sonu: durum ve rapor dosyasi
+Sub AppDone(ByVal status As String, Optional ByVal report As String = "")
+    If report <> "" Then AppWrite "report=" & report, True
+    AppWrite "status=" & status, True
+End Sub
+
+' Evet/Hayir sorusunun otomatik cevabi: is dosyasinda key = yesValue ise Evet, degilse Hayir
+Function AppYN(ByVal key As String, ByVal yesValue As String, ByVal def As String) As Long
+    If StrComp(AppVal(key, def), yesValue, vbTextCompare) = 0 Then AppYN = vbYes Else AppYN = vbNo
+End Function

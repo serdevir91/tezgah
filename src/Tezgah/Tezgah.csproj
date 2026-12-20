@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- SOLIDWORKS add-in (Faz 0a). Builds on macOS with the .NET SDK; runs only inside sldworks.exe (x64, .NET Framework 4.8).
+       InteropMode=embed (default): SW interop types are embedded, no Dassault DLL ships.
+       InteropMode=copy: interop DLLs are referenced normally and copied next to the add-in (fallback if embedded events fail). -->
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <OutputType>Library</OutputType>
+    <AssemblyName>Tezgah</AssemblyName>
+    <RootNamespace>Tezgah</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ComVisible>false</ComVisible>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <Version>0.2.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>0.2.0.0</FileVersion>
+    <Deterministic>true</Deterministic>
+    <InteropMode Condition="'$(InteropMode)' == ''">embed</InteropMode>
+    <DefineConstants Condition="'$(InteropMode)' == 'embed'">$(DefineConstants);INTEROP_EMBED</DefineConstants>
+    <InteropDir Condition="'$(InteropDir)' == ''">$(NuGetPackageRoot)bluebyte.solidworks.interops/2025.5.0/lib/</InteropDir>
+    <EmbedInterop>false</EmbedInterop>
+    <EmbedInterop Condition="'$(InteropMode)' == 'embed'">true</EmbedInterop>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net48" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="Microsoft.CSharp" />
+    <Compile Include="../Shared/*.cs" Link="Shared/%(Filename)%(Extension)" />
+    <Reference Include="SolidWorks.Interop.sldworks">
+      <HintPath>$(InteropDir)SolidWorks.Interop.sldworks.dll</HintPath>
+      <EmbedInteropTypes>$(EmbedInterop)</EmbedInteropTypes>
+    </Reference>
+    <Reference Include="SolidWorks.Interop.swconst">
+      <HintPath>$(InteropDir)SolidWorks.Interop.swconst.dll</HintPath>
+      <EmbedInteropTypes>$(EmbedInterop)</EmbedInteropTypes>
+    </Reference>
+    <Reference Include="SolidWorks.Interop.swpublished">
+      <HintPath>$(InteropDir)SolidWorks.Interop.swpublished.dll</HintPath>
+      <EmbedInteropTypes>$(EmbedInterop)</EmbedInteropTypes>
+    </Reference>
+  </ItemGroup>
+
+</Project>

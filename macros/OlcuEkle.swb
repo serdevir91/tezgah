@@ -1,0 +1,1084 @@
+' OlcuEkle.swb  (v3: ordinate + delik bilgisi + cap/yaricap, Model Items karisikligi yok)
+' v3: koordinat donusumu duzeltildi, rapora tani bilgisi eklendi.
+' v4: model eksenlerine gore egik modellenmis parcalar da olculur (on/ust/yan gorunus,
+'     kagittaki yatay/dikey kenarlardan anlasilir; izometrik gorunuse olcu konmaz).
+'     Donusum MathUtility olmadan, dogrudan gorunus matrisinden hesaplanir.
+' Teknik resimlere (.SLDDRW) duzenli olcu ekler, ornek resimdeki gibi:
+'   - Ana gorunus (en cok delik gorunen): Horizontal Ordinate (altta) + Vertical Ordinate (sagda).
+'     0 noktasi sol alt kenar; dis kenarlar, delik ve yay merkezleri, dik/yatay kenarlar olculur.
+'   - Diger gorunusler: sadece ana gorunuste OLCULMEMIS konumlar eklenir (tekrar yok).
+'     Iki konum kaldiysa duz olcu (ornek: yukseklik 73), daha fazlaysa ordinate grubu.
+'   - Delik sihirbazi delikleri: Hole Callout (6 x O13,50 THRU ALL, havsa vb.).
+'   - Diger delikler: cap olcusu, ayni captan birden fazlaysa "6x" on eki. Her cap bir kez.
+'   - Yaylar: 180 derece ve ustu cap (O110), kucukler yaricap (R). Her deger bir kez.
+'   - Gizli cizgilere ve izometrik / egik gorunuslere olcu konmaz.
+'   - Olcu cizgileri gorunusun disina konur; yandaki gorunus, antet veya revizyon tablosu
+'     varsa diger tarafa gecer. Gorunuslerin yerine dokunulmaz.
+'   - Sadece HIC olcusu olmayan resimlere ekler. Olcusu olan resme dokunmaz.
+'   - Olcu eklenemeyen resim (montaj resmi, bos resim) kaydedilmez.
+' Calistirma: Tools > Macro > Run > dosya turu *.swb > bu dosyayi sec.
+'   Klasor yolunu sorar; o klasor ve TUM alt klasorlerdeki .SLDDRW dosyalarini isler.
+'   Ozet ekranda gorunur, tam liste klasore OlcuEkle_rapor.txt olarak yazilir.
+' PDM kasasinda resim check-out edilmis olmali, yoksa kaydedilemez.
+
+Option Explicit
+
+' ---------------- AYARLAR ----------------
+Const ADD_HOLE_CALLOUTS As Boolean = True   ' delik sihirbazi delikleri icin Hole Callout
+Const DIM_OFFSET_MM As Double = 10          ' gorunus kenarindan olcu cizgisine (kagit mm)
+Const TEXT_ROOM_MM As Double = 16           ' olcu yazilari icin gereken bos alan (kagit mm)
+Const BORDER_MM As Double = 10              ' kagit kenari cercevesi
+Const TB_W_MM As Double = 185               ' antet (sag alt) genisligi
+Const TB_H_MM As Double = 60                ' antet yuksekligi
+Const REV_W_MM As Double = 180              ' revizyon tablosu (sag ust) genisligi
+Const REV_H_MM As Double = 20               ' revizyon tablosu yuksekligi
+
+' ---------------- API SABITLERI ----------------
+Const swDocPART As Long = 1
+Const swDocDRAWING As Long = 3
+Const swOpenDocOptions_Silent As Long = 1
+Const swOpenDocOptions_LoadModel As Long = 16
+Const swSaveAsOptions_Silent As Long = 1
+Const swImportModelItemsFromEntireModel As Long = 0
+Const swInsertholeCallout As Long = 1048576
+Const swViewEntityType_Edge As Long = 1
+Const swViewEntityType_Vertex As Long = 2
+Const swVerticalOrdinate As Long = 2
+Const swHorizontalOrdinate As Long = 3
+Const swDimensionTextPrefix As Long = 1
+
+' Aday dizisi alanlari: 0 model konumu, 1 kagit konumu, 2 tur (1 kenar, 2 daire, 3 kose),
+'                       3 varlik, 4 secim X, 5 secim Y, 6 secim turu
+Const K_LINE As Long = 1
+Const K_CIRCLE As Long = 2
+Const K_VERTEX As Long = 3
+
+Dim swApp As Object
+Dim fso As Object
+Dim mathUtil As Object
+Dim selMgr As Object
+Dim curModel As Object
+Dim okCount As Long
+Dim skipCount As Long
+Dim noDimCount As Long
+Dim errCount As Long
+Dim logText As String
+
+' Resim basina
+Dim covered As Object        ' "yon|konum" -> olculmus konumlar
+Dim circList As Collection   ' olculen daireler (konum kapsamasi icin)
+Dim xfCache As Object        ' gorunus adi -> donusum dizisi
+Dim orthoCache As Object     ' gorunus adi -> olculebilir mi
+Dim dbgNote As String
+Dim doneRadii As Object      ' olculmus yaricaplar
+Dim wizRadii As Object       ' delik sihirbazi yaricaplari (callout ile olculur)
+Dim useWizSkip As Boolean
+Dim sheetW As Double
+Dim sheetH As Double
+Dim partViewCount As Long
+' Tani sayaclari (resim basina, rapora yazilir)
+Dim dbgViews As Long, dbgPart As Long, dbgOrtho As Long, dbgEdges As Long
+Dim dbgSelFail As Long, dbgDimFail As Long, dbgDimOk As Long
+
+' ================= UYGULAMADAN CALISTIRMA (Montaj Editoru) =================
+' Uygulama makroyu calistirmadan once %TEMP%\MontajEditor_is.txt is dosyasini yazar
+' (UTF-16, satir basina ANAHTAR=deger). MACRO bu makronun adi ve EXPIRES gecmemisse
+' makro OTOMATIK modda calisir: pencere ve soru kutusu acmaz, degerleri is dosyasindan alir,
+' mesajlari RESULT dosyasina yazar. Is dosyasi okununca silinir. Elle calistirmada hicbir sey degismez.
+Dim appAuto As Boolean
+Dim appJob As Object
+
+Sub main()
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    Set mathUtil = swApp.GetMathUtility
+    AppInit "OlcuEkle"
+    okCount = 0
+    skipCount = 0
+    noDimCount = 0
+    errCount = 0
+    logText = ""
+
+    Dim lastFolder As String
+    lastFolder = GetSetting("SWMacros", "OlcuEkle", "Folder", "")
+    Dim active As Object
+    Set active = swApp.ActiveDoc
+    If Not active Is Nothing Then
+        If active.GetPathName <> "" Then lastFolder = fso.GetParentFolderName(active.GetPathName)
+    End If
+
+    Dim folder As String
+    folder = AppText("Hangi klasor? (tum alt klasorler dahil)" & vbCrLf & vbCrLf & _
+                      "Sadece olcusu olmayan teknik resimlere olcu eklenir.", _
+                      "Olcu Ekle", lastFolder, "FOLDER")
+    folder = Trim(Replace(folder, Chr(34), ""))
+    If folder = "" Then Exit Sub
+    If Not fso.FolderExists(folder) Then
+        AppMsg "Klasor bulunamadi: " & folder
+        Exit Sub
+    End If
+    SaveSetting "SWMacros", "OlcuEkle", "Folder", folder
+
+    ProcessFolder fso.GetFolder(folder)
+
+    Dim logPath As String
+    logPath = fso.BuildPath(folder, "OlcuEkle_rapor.txt")
+    On Error Resume Next
+    Dim ts As Object
+    Set ts = fso.CreateTextFile(logPath, True)
+    If Not ts Is Nothing Then
+        ts.Write logText
+        ts.Close
+    Else
+        logPath = "(yazilamadi)"
+    End If
+    On Error GoTo 0
+
+    Dim summary As String
+    summary = okCount & " resme olcu eklendi" & vbCrLf & _
+              skipCount & " resimde zaten olcu vardi (dokunulmadi)" & vbCrLf & _
+              noDimCount & " resimde eklenecek olcu yok (montaj / bos resim)" & vbCrLf & _
+              errCount & " hata" & vbCrLf & vbCrLf & _
+              "Tam liste: " & logPath
+    If Len(logText) < 700 Then summary = summary & vbCrLf & vbCrLf & logText
+    AppMsg summary, , "Olcu Ekle"
+    AppDone "ok", logPath
+End Sub
+
+Sub ProcessFolder(fld As Object)
+    Dim f As Object
+    For Each f In fld.Files
+        If LCase(fso.GetExtensionName(f.Name)) = "slddrw" And Left(f.Name, 2) <> "~$" Then
+            LogResult f.Path, AddDims(f.Path)
+        End If
+    Next
+    Dim sf As Object
+    For Each sf In fld.SubFolders
+        ProcessFolder sf
+    Next
+End Sub
+
+Sub LogResult(path As String, result As String)
+    If Left(result, 3) = "OK " Then
+        okCount = okCount + 1
+    ElseIf InStr(result, "olcu zaten var") > 0 Then
+        skipCount = skipCount + 1
+    ElseIf InStr(result, "eklenecek olcu yok") > 0 Then
+        noDimCount = noDimCount + 1
+    Else
+        errCount = errCount + 1
+    End If
+    logText = logText & fso.GetFileName(path) & ": " & result & vbCrLf
+End Sub
+
+' ================= RESIM =================
+Function AddDims(drwPath As String) As String
+    Dim res As String, wasOpen As Boolean, errs As Long, warns As Long
+    Dim model As Object, drw As Object
+    res = ""
+    wasOpen = Not (swApp.GetOpenDocumentByName(drwPath) Is Nothing)
+
+    On Error GoTo Failed
+    Set model = swApp.OpenDoc6(drwPath, swDocDRAWING, swOpenDocOptions_Silent Or swOpenDocOptions_LoadModel, "", errs, warns)
+    If model Is Nothing Then
+        AddDims = "acilamadi"
+        Exit Function
+    End If
+    swApp.ActivateDoc3 model.GetTitle, False, 0, errs
+    Set drw = model
+    Set curModel = model
+    Set selMgr = model.SelectionManager
+
+    Dim sheetNames As Variant
+    sheetNames = drw.GetSheetNames
+    If Not IsArray(sheetNames) Then
+        res = "sayfa bulunamadi"
+        GoTo Cleanup
+    End If
+
+    If CountAllDims(drw, sheetNames) > 0 Then
+        res = "atlandi (olcu zaten var)"
+        GoTo Cleanup
+    End If
+
+    Set covered = CreateObject("Scripting.Dictionary")
+    Set circList = New Collection
+    Set xfCache = CreateObject("Scripting.Dictionary")
+    Set orthoCache = CreateObject("Scripting.Dictionary")
+    dbgNote = ""
+    Set doneRadii = CreateObject("Scripting.Dictionary")
+    Set wizRadii = CreateObject("Scripting.Dictionary")
+    useWizSkip = False
+    partViewCount = 0
+    dbgViews = 0: dbgPart = 0: dbgOrtho = 0: dbgEdges = 0
+    dbgSelFail = 0: dbgDimFail = 0: dbgDimOk = 0
+    On Error Resume Next
+    drw.ResolveOutOfDateLightWeightComponents
+    On Error GoTo Failed
+
+    ' 1) Delik sihirbazi delikleri: Hole Callout (tum gorunusler, tekrar yok)
+    If ADD_HOLE_CALLOUTS Then
+        Dim fv As Object, anns As Variant
+        drw.ActivateSheet sheetNames(0)
+        Set fv = drw.GetFirstView
+        If Not fv Is Nothing Then Set fv = fv.GetNextView
+        If Not fv Is Nothing Then
+            drw.ActivateView fv.GetName2
+            model.ClearSelection2 True
+            anns = drw.InsertModelAnnotations3(swImportModelItemsFromEntireModel, swInsertholeCallout, True, True, False, False)
+            If IsArray(anns) Then useWizSkip = (UBound(anns) >= 0)
+        End If
+    End If
+
+    ' 2) Her sayfa: izometrikteki callout'lari sil, sonra olculendir
+    Dim i As Long
+    For i = 0 To UBound(sheetNames)
+        drw.ActivateSheet sheetNames(i)
+        DeleteNonOrthoDims drw, model
+        DimensionSheet drw, model
+    Next
+
+    Dim total As Long
+    total = CountAllDims(drw, sheetNames)
+    drw.ActivateSheet sheetNames(0)
+    model.ClearSelection2 True
+
+    If total = 0 Then
+        If partViewCount = 0 Then
+            res = "eklenecek olcu yok (parca gorunusu yok; montaj resmi olabilir)"
+        Else
+            res = "eklenecek olcu yok"
+        End If
+        res = res & " [" & DebugInfo() & "]"
+        If wasOpen Then res = res & " - acik resim kaydedilmedi"
+        GoTo Cleanup
+    End If
+
+    model.GraphicsRedraw2
+    If model.Save3(swSaveAsOptions_Silent, errs, warns) Then
+        res = "OK " & total & " olcu [" & DebugInfo() & "]"
+    Else
+        res = "kaydedilemedi (hata " & errs & "; PDM'de check-out edilmis mi?)"
+    End If
+
+Cleanup:
+    On Error Resume Next
+    If Not wasOpen Then swApp.CloseDoc model.GetPathName
+    AddDims = res
+    Exit Function
+
+Failed:
+    res = "hata: " & Err.Description
+    Resume Cleanup
+End Function
+
+' Aktif sayfanin parca gorunuslerini olculendirir
+Sub DimensionSheet(drw As Object, model As Object)
+    Dim sp As Variant
+    sp = drw.GetCurrentSheet.GetProperties2
+    sheetW = sp(5)
+    sheetH = sp(6)
+
+    Dim allViews As Collection, ortho As Collection
+    Set allViews = New Collection
+    Set ortho = New Collection
+    Dim v As Object, kH As Variant, kV As Variant
+    Set v = drw.GetFirstView
+    If Not v Is Nothing Then Set v = v.GetNextView
+    Do While Not v Is Nothing
+        allViews.Add v
+        dbgViews = dbgViews + 1
+        If IsPartView(v) Then
+            dbgPart = dbgPart + 1
+            If IsOrtho(v, kH, kV) Then
+                ortho.Add v
+                dbgOrtho = dbgOrtho + 1
+            End If
+        End If
+        Set v = v.GetNextView
+    Loop
+    If ortho.Count = 0 Then Exit Sub
+    partViewCount = partViewCount + ortho.Count
+
+    ' Siralama: en cok delik / daire merkezi gorunen gorunus once (ana gorunus), esitse buyuk olan
+    Dim n As Long, i As Long, j As Long
+    n = ortho.Count
+    Dim arr() As Object, score() As Double, tmpO As Object, tmpS As Double, ol As Variant
+    ReDim arr(1 To n)
+    ReDim score(1 To n)
+    For i = 1 To n
+        Set arr(i) = ortho(i)
+        ol = arr(i).GetOutline
+        score(i) = CountEndOnCircles(arr(i)) * 1000000# + (ol(2) - ol(0)) * (ol(3) - ol(1))
+    Next
+    For i = 1 To n - 1
+        For j = i + 1 To n
+            If score(j) > score(i) Then
+                Set tmpO = arr(i): Set arr(i) = arr(j): Set arr(j) = tmpO
+                tmpS = score(i): score(i) = score(j): score(j) = tmpS
+            End If
+        Next
+    Next
+
+    ' Once tum gorunuslerde cap / yaricap (konum kapsamasi icin), sonra ordinate'ler
+    For i = 1 To n
+        CircleDims arr(i), model
+    Next
+    For i = 1 To n
+        OrdinateDims arr(i), model, allViews
+    Next
+    model.ClearSelection2 True
+End Sub
+
+Function IsPartView(v As Object) As Boolean
+    Dim rd As Object
+    IsPartView = False
+    On Error Resume Next
+    Set rd = v.ReferencedDocument
+    If rd Is Nothing Then
+        IsPartView = (LCase(Right(v.GetReferencedModelName, 7)) = ".sldprt")
+        Exit Function
+    End If
+    IsPartView = (rd.GetType = swDocPART)
+End Function
+
+' Olculebilir (on/ust/yan tipi) gorunus mu? kH / kV: kagit X / Y'sine denk gelen model yonleri.
+' Parca model eksenlerine gore egik olsa da calisir; izometrik gorunus olculmez.
+Function IsOrtho(v As Object, ByRef kH As Variant, ByRef kV As Variant) As Boolean
+    Dim xf As Variant, key As String
+    IsOrtho = False
+    On Error GoTo NoXf
+    xf = GetXf(v)
+    If Not IsArray(xf) Then Exit Function
+    kH = CanonDir(xf(0), xf(3), xf(6))
+    kV = CanonDir(xf(1), xf(4), xf(7))
+    key = v.GetName2
+    If orthoCache.Exists(key) Then
+        IsOrtho = orthoCache(key)
+        Exit Function
+    End If
+    IsOrtho = ViewLooksOrtho(v)
+    orthoCache.Add key, IsOrtho
+    Exit Function
+NoXf:
+    If dbgNote = "" Then dbgNote = "IsOrtho: " & Err.Description
+End Function
+
+' Gorunusun kagit uzerinde yatay ve dikey kenarlari var mi? (izometrikte yatay kenar olmaz)
+Function ViewLooksOrtho(v As Object) As Boolean
+    Dim ents As Variant, e As Variant, crv As Object, pr As Variant, s As Variant, t As Variant
+    Dim cp As Variant, av As Variant, nL As Long, nH As Long, nV As Long, nC As Long
+    Dim dx As Double, dy As Double
+    ViewLooksOrtho = False
+    On Error Resume Next
+    ents = VisEnts(v, swViewEntityType_Edge)
+    If Not IsArray(ents) Then Exit Function
+    For Each e In ents
+        Set crv = Nothing
+        Set crv = e.GetCurve
+        If Not crv Is Nothing Then
+            If crv.IsLine Then
+                pr = e.GetCurveParams2
+                s = ToSheet(v, pr(0), pr(1), pr(2))
+                t = ToSheet(v, pr(3), pr(4), pr(5))
+                dx = Abs(s(0) - t(0))
+                dy = Abs(s(1) - t(1))
+                If dx > 0.000001 Or dy > 0.000001 Then
+                    nL = nL + 1
+                    If dx < 0.000001 Then nV = nV + 1
+                    If dy < 0.000001 Then nH = nH + 1
+                End If
+            ElseIf crv.IsCircle Then
+                cp = crv.CircleParams
+                av = VecToSheet(v, cp(3), cp(4), cp(5))
+                If Abs(av(2)) > 0.99 Then nC = nC + 1
+            End If
+        End If
+    Next
+    If nL = 0 Then
+        ViewLooksOrtho = (nC > 0)
+    Else
+        ViewLooksOrtho = (nH >= 1 And nV >= 1 And (nH + nV) >= 0.4 * nL)
+    End If
+End Function
+
+' Birim yon; isareti sabit (en buyuk bilesen pozitif) ki ayni yon her gorunuste ayni anahtari alsin
+Function CanonDir(ByVal a As Double, ByVal b As Double, ByVal c As Double) As Variant
+    Dim L As Double, m As Double
+    L = Sqr(a * a + b * b + c * c)
+    If L = 0 Then L = 1
+    a = a / L: b = b / L: c = c / L
+    If Abs(a) < 0.000000001 Then a = 0
+    If Abs(b) < 0.000000001 Then b = 0
+    If Abs(c) < 0.000000001 Then c = 0
+    m = a
+    If Abs(b) > Abs(m) Then m = b
+    If Abs(c) > Abs(m) Then m = c
+    If m < 0 Then
+        a = -a: b = -b: c = -c
+    End If
+    CanonDir = Array(a, b, c)
+End Function
+
+' Gorunusun model -> kagit donusumu (16 sayi: 3x3 donme, oteleme, olcek), gorunus basina bir kez
+Function GetXf(v As Object) As Variant
+    Dim t As Object, d As Variant, k As String
+    GetXf = Empty
+    On Error Resume Next
+    k = v.GetName2
+    If xfCache.Exists(k) Then
+        GetXf = xfCache(k)
+        Exit Function
+    End If
+    Set t = Nothing
+    Set t = v.ModelToViewTransform
+    If t Is Nothing Then
+        If dbgNote = "" Then dbgNote = "donusum yok: " & k
+        Exit Function
+    End If
+    d = t.ArrayData
+    If Not IsArray(d) Then Exit Function
+    If UBound(d) < 12 Then Exit Function
+    xfCache.Add k, d
+    GetXf = d
+End Function
+
+' ================= DAIRE / YAY =================
+' Gorunuste ucundan gorunen dairelerin farkli merkez sayisi
+Function CountEndOnCircles(v As Object) As Long
+    Dim ents As Variant, e As Variant, crv As Object, cp As Variant, av As Variant, pc As Variant
+    Dim seen As Object, key As String
+    Set seen = CreateObject("Scripting.Dictionary")
+    On Error Resume Next
+    ents = VisEnts(v, swViewEntityType_Edge)
+    If Not IsArray(ents) Then Exit Function
+    For Each e In ents
+        Set crv = e.GetCurve
+        If Not crv Is Nothing Then
+            If crv.IsCircle Then
+                cp = crv.CircleParams
+                av = VecToSheet(v, cp(3), cp(4), cp(5))
+                If Abs(av(2)) > 0.99 Then
+                    pc = ToSheet(v, cp(0), cp(1), cp(2))
+                    key = CStr(Round(pc(0) * 100000#)) & "|" & CStr(Round(pc(1) * 100000#))
+                    If Not seen.Exists(key) Then seen.Add key, True
+                End If
+            End If
+        End If
+    Next
+    CountEndOnCircles = seen.Count
+End Function
+
+Sub CircleDims(v As Object, model As Object)
+    Dim ents As Variant, e As Variant, crv As Object, cp As Variant, av As Variant, pc As Variant
+    Dim seen As Object, cnt As Object, list As Collection, key As String, rk As String
+    Dim full As Boolean, sc As Double
+    Set seen = CreateObject("Scripting.Dictionary")
+    Set cnt = CreateObject("Scripting.Dictionary")
+    Set list = New Collection
+    On Error Resume Next
+    sc = v.ScaleDecimal
+    ents = VisEnts(v, swViewEntityType_Edge)
+    If Not IsArray(ents) Then Exit Sub
+
+    ' Daireleri topla (ayni yer + ayni cap bir kez), delik sihirbazi caplarini isaretle
+    For Each e In ents
+        Set crv = e.GetCurve
+        If Not crv Is Nothing Then
+            If crv.IsCircle Then
+                cp = crv.CircleParams
+                av = VecToSheet(v, cp(3), cp(4), cp(5))
+                If Abs(av(2)) > 0.99 Then
+                    full = IsFullCircle(e)
+                    pc = ToSheet(v, cp(0), cp(1), cp(2))
+                    rk = RKey(cp(6))
+                    key = CStr(full) & "|" & rk & "|" & CStr(Round(pc(0) * 100000#)) & "|" & CStr(Round(pc(1) * 100000#))
+                    If Not seen.Exists(key) Then
+                        seen.Add key, True
+                        list.Add Array(e, cp, full, pc)
+                        If full Then
+                            If cnt.Exists(rk) Then cnt(rk) = cnt(rk) + 1 Else cnt.Add rk, 1
+                        End If
+                        If IsWizardEdge(e) Then
+                            If Not wizRadii.Exists(rk) Then wizRadii.Add rk, True
+                        End If
+                    End If
+                End If
+            End If
+        End If
+    Next
+
+    Dim it As Variant, dd As Object, rs As Double, off As Double
+    off = DIM_OFFSET_MM / 1000#
+    For Each it In list
+        Set e = it(0)
+        cp = it(1)
+        full = it(2)
+        pc = it(3)
+        rk = RKey(cp(6))
+        rs = cp(6) * sc
+        If Not doneRadii.Exists(rk) Then
+            doneRadii.Add rk, True
+            Set dd = Nothing
+            If full Then
+                If Not (useWizSkip And wizRadii.Exists(rk)) Then
+                    If Not SelectItem(Array(0, 0, K_CIRCLE, e, pc(0) + rs, pc(1), "EDGE"), v, False) Then
+                        dbgSelFail = dbgSelFail + 1
+                    Else
+                        Set dd = model.AddDiameterDimension2(pc(0) - 0.7071 * (rs + off), pc(1) + 0.7071 * (rs + off), 0)
+                        DimResult dd
+                        If Not dd Is Nothing Then
+                            If cnt.Exists(rk) Then
+                                If cnt(rk) > 1 Then dd.SetText swDimensionTextPrefix, cnt(rk) & "x "
+                            End If
+                        End If
+                    End If
+                End If
+            Else
+                ArcDim v, model, e, cp, pc, rs, off
+            End If
+            model.ClearSelection2 True
+        End If
+        ' Capi bilinen dairenin kenar konumlari (merkez +/- r) olculmus sayilir
+        CoverCircle cp
+    Next
+End Sub
+
+' Yay: 180 derece ve ustu cap, kucugu yaricap. Yazi yayin ortasindan disari.
+Sub ArcDim(v As Object, model As Object, e As Variant, cp As Variant, pc As Variant, ByVal rs As Double, ByVal off As Double)
+    Dim pr As Variant, crv As Object, ev As Variant, um As Double
+    Dim mx As Double, my As Double, mz As Double, qx As Double, qy As Double, qz As Double
+    Dim dotv As Double, qlen As Double, big As Boolean, pm As Variant, dx As Double, dy As Double, L As Double
+    On Error Resume Next
+    pr = e.GetCurveParams2
+    Set crv = e.GetCurve
+    um = (pr(6) + pr(7)) / 2
+    ev = crv.Evaluate2(um, 0)
+    If IsArray(ev(0)) Then ev = ev(0)
+    mx = ev(0): my = ev(1): mz = ev(2)
+    qx = (pr(0) + pr(3)) / 2 - cp(0)
+    qy = (pr(1) + pr(4)) / 2 - cp(1)
+    qz = (pr(2) + pr(5)) / 2 - cp(2)
+    qlen = Sqr(qx * qx + qy * qy + qz * qz)
+    dotv = (mx - cp(0)) * qx + (my - cp(1)) * qy + (mz - cp(2)) * qz
+    big = (qlen < cp(6) * 0.01) Or (dotv < 0)
+
+    pm = ToSheet(v, mx, my, mz)
+    dx = pm(0) - pc(0)
+    dy = pm(1) - pc(1)
+    L = Sqr(dx * dx + dy * dy)
+    If L < 0.0000001 Then dx = -0.7071: dy = 0.7071: L = 1
+    dx = dx / L
+    dy = dy / L
+
+    Dim dd As Object
+    If SelectItem(Array(0, 0, K_CIRCLE, e, pm(0), pm(1), "EDGE"), v, False) Then
+        Set dd = Nothing
+        If big Then
+            Set dd = model.AddDiameterDimension2(pc(0) + dx * (rs + off), pc(1) + dy * (rs + off), 0)
+        Else
+            Set dd = model.AddRadialDimension2(pc(0) + dx * (rs + off), pc(1) + dy * (rs + off), 0)
+        End If
+        DimResult dd
+    Else
+        dbgSelFail = dbgSelFail + 1
+    End If
+End Sub
+
+Sub CoverCircle(cp As Variant)
+    circList.Add Array(cp(0), cp(1), cp(2), cp(3), cp(4), cp(5), cp(6))
+End Sub
+
+' Capi olculmus dairelerin bu yondeki kenar konumlari (merkez +/- r) olculmus sayilir
+Sub CoverCirclesFor(u As Variant)
+    Dim c As Variant, a As Double, p As Double
+    For Each c In circList
+        a = c(3) * u(0) + c(4) * u(1) + c(5) * u(2)
+        If Abs(a) < 0.01 Then
+            p = c(0) * u(0) + c(1) * u(1) + c(2) * u(2)
+            covered(PosKey(u, p + c(6))) = True
+            covered(PosKey(u, p - c(6))) = True
+        End If
+    Next
+End Sub
+
+Function IsFullCircle(e As Variant) As Boolean
+    Dim sv As Object
+    IsFullCircle = True
+    On Error Resume Next
+    Set sv = e.GetStartVertex
+    If Not sv Is Nothing Then IsFullCircle = False
+End Function
+
+' Kenar delik sihirbazi (Hole Wizard) ozelligine mi ait?
+Function IsWizardEdge(e As Variant) As Boolean
+    Dim fcs As Variant, i As Long, ft As Object
+    IsWizardEdge = False
+    On Error Resume Next
+    fcs = e.GetTwoAdjacentFaces2
+    If Not IsArray(fcs) Then Exit Function
+    For i = LBound(fcs) To UBound(fcs)
+        If IsObject(fcs(i)) Then
+            If Not fcs(i) Is Nothing Then
+                Set ft = Nothing
+                Set ft = fcs(i).GetFeature
+                If Not ft Is Nothing Then
+                    If InStr(LCase(ft.GetTypeName2), "holewzd") > 0 Then IsWizardEdge = True
+                End If
+            End If
+        End If
+    Next
+End Function
+
+' ================= ORDINATE =================
+Sub OrdinateDims(v As Object, model As Object, allViews As Collection)
+    Dim kH As Variant, kV As Variant
+    If Not IsOrtho(v, kH, kV) Then Exit Sub
+
+    Dim hC As Collection, vC As Collection
+    Set hC = New Collection
+    Set vC = New Collection
+    Dim ents As Variant, e As Variant, crv As Object, pr As Variant, s As Variant, t As Variant
+    Dim cp As Variant, av As Variant, pc As Variant, pt As Variant, sc As Double, rs As Double
+    On Error Resume Next
+    sc = v.ScaleDecimal
+
+    ents = VisEnts(v, swViewEntityType_Edge)
+    If IsArray(ents) Then dbgEdges = dbgEdges + UBound(ents) + 1
+    If IsArray(ents) Then
+        For Each e In ents
+            Set crv = Nothing
+            Set crv = e.GetCurve
+            If Not crv Is Nothing Then
+                If crv.IsLine Then
+                    pr = e.GetCurveParams2
+                    s = ToSheet(v, pr(0), pr(1), pr(2))
+                    t = ToSheet(v, pr(3), pr(4), pr(5))
+                    ' dik kenar -> yatay konum, yatay kenar -> dikey konum
+                    If Abs(s(0) - t(0)) < 0.000001 And Abs(s(1) - t(1)) > 0.000001 Then
+                        hC.Add Array(Coord(pr, kH), s(0), K_LINE, e, s(0), (s(1) + t(1)) / 2, "EDGE")
+                    ElseIf Abs(s(1) - t(1)) < 0.000001 And Abs(s(0) - t(0)) > 0.000001 Then
+                        vC.Add Array(Coord(pr, kV), s(1), K_LINE, e, (s(0) + t(0)) / 2, s(1), "EDGE")
+                    End If
+                ElseIf crv.IsCircle Then
+                    cp = crv.CircleParams
+                    av = VecToSheet(v, cp(3), cp(4), cp(5))
+                    If Abs(av(2)) > 0.99 Then
+                        pc = ToSheet(v, cp(0), cp(1), cp(2))
+                        rs = cp(6) * sc
+                        hC.Add Array(Coord(cp, kH), pc(0), K_CIRCLE, e, pc(0) + rs, pc(1), "EDGE")
+                        vC.Add Array(Coord(cp, kV), pc(1), K_CIRCLE, e, pc(0) + rs, pc(1), "EDGE")
+                    End If
+                End If
+            End If
+        Next
+    End If
+
+    ' Koseler sadece en dis konumlar icin (kenar yoksa)
+    ents = VisEnts(v, swViewEntityType_Vertex)
+    If IsArray(ents) Then
+        For Each e In ents
+            pt = e.GetPoint
+            If IsArray(pt) Then
+                s = ToSheet(v, pt(0), pt(1), pt(2))
+                hC.Add Array(Coord(pt, kH), s(0), K_VERTEX, e, s(0), s(1), "VERTEX")
+                vC.Add Array(Coord(pt, kV), s(1), K_VERTEX, e, s(0), s(1), "VERTEX")
+            End If
+        Next
+    End If
+    On Error GoTo 0
+
+    DimAxis v, model, kH, True, hC, allViews
+    DimAxis v, model, kV, False, vC, allViews
+End Sub
+
+' Model noktasinin u yonundeki konumu
+Function Coord(arr As Variant, u As Variant) As Double
+    Coord = arr(0) * u(0) + arr(1) * u(1) + arr(2) * u(2)
+End Function
+
+' Bir eksendeki konumlari olculendirir: 2 konum = duz olcu, fazlasi = ordinate grubu
+Sub DimAxis(v As Object, model As Object, k As Variant, ByVal isH As Boolean, cands As Collection, allViews As Collection)
+    If cands.Count = 0 Then Exit Sub
+    CoverCirclesFor k
+    Dim uniq As Object, c As Variant, key As String, it As Variant
+    Set uniq = CreateObject("Scripting.Dictionary")
+    For Each c In cands
+        key = PosKey(k, c(0))
+        If uniq.Exists(key) Then
+            it = uniq(key)
+            If c(2) < it(2) Then uniq(key) = c
+        Else
+            uniq.Add key, c
+        End If
+    Next
+
+    Dim ks As Variant, i As Long, j As Long, mn As Double, mx As Double
+    ks = uniq.Keys
+    mn = 1E+30
+    mx = -1E+30
+    For i = 0 To UBound(ks)
+        it = uniq(ks(i))
+        If it(1) < mn Then mn = it(1)
+        If it(1) > mx Then mx = it(1)
+    Next
+
+    ' Secilecek konumlar: taban (en sol / en alt) her zaman; digerleri olculmemisse
+    Dim lst() As Variant, cnt As Long, isEnd As Boolean, isBase As Boolean
+    ReDim lst(0 To UBound(ks))
+    cnt = 0
+    For i = 0 To UBound(ks)
+        it = uniq(ks(i))
+        isBase = (Abs(it(1) - mn) < 0.000000001)
+        isEnd = isBase Or (Abs(it(1) - mx) < 0.000000001)
+        If it(2) < K_VERTEX Or isEnd Then
+            If isBase Or Not covered.Exists(ks(i)) Then
+                lst(cnt) = it
+                cnt = cnt + 1
+            End If
+        End If
+    Next
+    If cnt < 2 Then Exit Sub
+
+    ' Kagit konumuna gore sirala (taban ilk)
+    Dim tmp As Variant
+    For i = 0 To cnt - 2
+        For j = i + 1 To cnt - 1
+            If lst(j)(1) < lst(i)(1) Then
+                tmp = lst(i): lst(i) = lst(j): lst(j) = tmp
+            End If
+        Next
+    Next
+
+    ' Yer: yatay olcu altta, dikey olcu sagda; dolu ise ters tarafa
+    Dim ol As Variant, off As Double, room As Double, px As Double, py As Double
+    ol = v.GetOutline
+    off = DIM_OFFSET_MM / 1000#
+    room = (DIM_OFFSET_MM + TEXT_ROOM_MM) / 1000#
+    If isH Then
+        If ZoneFree(ol(0), ol(1) - room, ol(2), ol(1), v, allViews) Then
+            py = ol(1) - off
+        ElseIf ZoneFree(ol(0), ol(3), ol(2), ol(3) + room, v, allViews) Then
+            py = ol(3) + off
+        Else
+            py = ol(1) - off
+        End If
+    Else
+        If ZoneFree(ol(2), ol(1), ol(2) + room, ol(3), v, allViews) Then
+            px = ol(2) + off
+        ElseIf ZoneFree(ol(0) - room, ol(1), ol(0), ol(3), v, allViews) Then
+            px = ol(0) - off
+        Else
+            px = ol(2) + off
+        End If
+    End If
+
+    ' Sec: taban once
+    model.ClearSelection2 True
+    Dim okSel As Boolean
+    okSel = SelectItem(lst(0), v, False)
+    For i = 1 To cnt - 1
+        If Not SelectItem(lst(i), v, True) Then okSel = False
+    Next
+    If Not okSel Then
+        dbgSelFail = dbgSelFail + 1
+        model.ClearSelection2 True
+        Exit Sub
+    End If
+
+    On Error Resume Next
+    Dim dd As Object, ordOk As Boolean
+    Set dd = Nothing
+    If cnt = 2 Then
+        If isH Then
+            Set dd = model.AddHorizontalDimension2((lst(0)(1) + lst(1)(1)) / 2, py, 0)
+        Else
+            Set dd = model.AddVerticalDimension2(px, (lst(0)(1) + lst(1)(1)) / 2, 0)
+        End If
+        DimResult dd
+    Else
+        ordOk = False
+        If isH Then
+            ordOk = model.Extension.AddOrdinateDimension(swHorizontalOrdinate, lst(0)(1), py, 0)
+        Else
+            ordOk = model.Extension.AddOrdinateDimension(swVerticalOrdinate, px, lst(0)(1), 0)
+        End If
+        If ordOk Then dbgDimOk = dbgDimOk + 1 Else dbgDimFail = dbgDimFail + 1
+        model.SetPickMode
+    End If
+    model.ClearSelection2 True
+    On Error GoTo 0
+
+    For i = 0 To cnt - 1
+        covered(PosKey(k, lst(i)(0))) = True
+    Next
+End Sub
+
+' Bolge bos mu? Kagit kenari, antet, revizyon tablosu ve diger gorunuslerle cakismamali.
+Function ZoneFree(ByVal x1 As Double, ByVal y1 As Double, ByVal x2 As Double, ByVal y2 As Double, _
+                  self As Object, allViews As Collection) As Boolean
+    Dim b As Double, ov As Object, o As Variant
+    ZoneFree = False
+    b = BORDER_MM / 1000#
+    If x1 < b Or y1 < b Or x2 > sheetW - b Or y2 > sheetH - b Then Exit Function
+    If Overlap(x1, y1, x2, y2, sheetW - b - TB_W_MM / 1000#, b, sheetW - b, b + TB_H_MM / 1000#) Then Exit Function
+    If Overlap(x1, y1, x2, y2, sheetW - b - REV_W_MM / 1000#, sheetH - b - REV_H_MM / 1000#, sheetW - b, sheetH - b) Then Exit Function
+    For Each ov In allViews
+        If Not ov Is self Then
+            o = ov.GetOutline
+            If Overlap(x1, y1, x2, y2, o(0), o(1), o(2), o(3)) Then Exit Function
+        End If
+    Next
+    ZoneFree = True
+End Function
+
+Function Overlap(ByVal ax1 As Double, ByVal ay1 As Double, ByVal ax2 As Double, ByVal ay2 As Double, _
+                 ByVal bx1 As Double, ByVal by1 As Double, ByVal bx2 As Double, ByVal by2 As Double) As Boolean
+    Overlap = Not (ax2 <= bx1 Or bx2 <= ax1 Or ay2 <= by1 Or by2 <= ay1)
+End Function
+
+' ================= YARDIMCILAR =================
+' Varligi gorunus icinde secer; olmazsa kagit koordinatindan secer
+Function SelectItem(it As Variant, v As Object, ByVal appendSel As Boolean) As Boolean
+    Dim sd As Object, ok As Boolean
+    ok = False
+    On Error Resume Next
+    ok = v.SelectEntity(it(3), appendSel)
+    If Err.Number <> 0 Then ok = False
+    Err.Clear
+    If ok Then
+        SelectItem = True
+        Exit Function
+    End If
+    Set sd = selMgr.CreateSelectData
+    Set sd.View = v
+    If Err.Number <> 0 Then
+        Err.Clear
+        sd.View = v
+    End If
+    Err.Clear
+    ok = it(3).Select4(appendSel, sd)
+    If Err.Number <> 0 Then ok = False
+    Err.Clear
+    If Not ok Then
+        ok = curModel.Extension.SelectByID2("", it(6), it(4), it(5), 0, appendSel, 0, Nothing, 0)
+    End If
+    SelectItem = ok
+End Function
+
+' Model noktasi -> kagit koordinati (m). SolidWorks: satir 1 = x ekseni, p' = (p * R) * olcek + T
+Function ToSheet(v As Object, ByVal x As Double, ByVal y As Double, ByVal z As Double) As Variant
+    Dim d As Variant, sc As Double
+    d = GetXf(v)
+    sc = d(12)
+    If sc = 0 Then sc = 1
+    ToSheet = Array((x * d(0) + y * d(3) + z * d(6)) * sc + d(9), _
+                    (x * d(1) + y * d(4) + z * d(7)) * sc + d(10), _
+                    (x * d(2) + y * d(5) + z * d(8)) * sc + d(11))
+End Function
+
+' Model yonu -> kagit yonu (birim)
+Function VecToSheet(v As Object, ByVal x As Double, ByVal y As Double, ByVal z As Double) As Variant
+    Dim d As Variant, a As Double, b As Double, c As Double, L As Double
+    d = GetXf(v)
+    a = x * d(0) + y * d(3) + z * d(6)
+    b = x * d(1) + y * d(4) + z * d(7)
+    c = x * d(2) + y * d(5) + z * d(8)
+    L = Sqr(a * a + b * b + c * c)
+    If L = 0 Then L = 1
+    VecToSheet = Array(a / L, b / L, c / L)
+End Function
+
+' Gorunusteki gorunen varliklar: once bilesen bazinda (API ornegi gibi), olmazsa Nothing ile
+Function VisEnts(v As Object, ByVal entType As Long) As Variant
+    Dim comps As Variant, i As Long, j As Long, part As Variant, out() As Object, n As Long
+    VisEnts = Empty
+    n = 0
+    On Error Resume Next
+    comps = Empty
+    comps = v.GetVisibleComponents
+    If IsArray(comps) Then
+        For i = LBound(comps) To UBound(comps)
+            part = Empty
+            part = v.GetVisibleEntities2(comps(i), entType)
+            If IsArray(part) Then
+                For j = LBound(part) To UBound(part)
+                    ReDim Preserve out(0 To n)
+                    Set out(n) = part(j)
+                    n = n + 1
+                Next
+            End If
+        Next
+    End If
+    If n = 0 Then
+        part = Empty
+        part = v.GetVisibleEntities2(Nothing, entType)
+        If IsArray(part) Then
+            VisEnts = part
+            Exit Function
+        End If
+    End If
+    If n > 0 Then VisEnts = out
+End Function
+
+Sub DimResult(dd As Object)
+    If dd Is Nothing Then dbgDimFail = dbgDimFail + 1 Else dbgDimOk = dbgDimOk + 1
+End Sub
+
+Function DebugInfo() As String
+    DebugInfo = "gorunus " & dbgViews & ", parca " & dbgPart & ", dik " & dbgOrtho & _
+                ", kenar " & dbgEdges & ", secim hatasi " & dbgSelFail & _
+                ", olcu ok " & dbgDimOk & ", olcu hatasi " & dbgDimFail
+    If dbgNote <> "" Then DebugInfo = DebugInfo & ", not: " & dbgNote
+End Function
+
+' Konum anahtari: model yonu + o yondeki konum (0,001 mm)
+Function PosKey(u As Variant, ByVal pos As Double) As String
+    PosKey = CStr(CLng(Round(u(0) * 1000#))) & "," & CStr(CLng(Round(u(1) * 1000#))) & "," & _
+             CStr(CLng(Round(u(2) * 1000#))) & "|" & CStr(CLng(Round(pos * 1000000#)))
+End Function
+
+Function RKey(ByVal r As Double) As String
+    RKey = CStr(CLng(Round(r * 1000000#)))
+End Function
+
+' Tum sayfalardaki olcu sayisi
+Function CountAllDims(drw As Object, sheetNames As Variant) As Long
+    Dim i As Long, n As Long
+    n = 0
+    For i = 0 To UBound(sheetNames)
+        drw.ActivateSheet sheetNames(i)
+        n = n + ActiveSheetDims(drw)
+    Next
+    CountAllDims = n
+End Function
+
+Function ActiveSheetDims(drw As Object) As Long
+    Dim v As Object, n As Long
+    n = 0
+    Set v = drw.GetFirstView
+    Do While Not v Is Nothing
+        n = n + v.GetDisplayDimensionCount
+        Set v = v.GetNextView
+    Loop
+    ActiveSheetDims = n
+End Function
+
+' Aktif sayfada dik olmayan (izometrik / egik) gorunuslerdeki olculeri siler
+Sub DeleteNonOrthoDims(drw As Object, model As Object)
+    Dim v As Object, dd As Object, picked As Long, kH As Variant, kV As Variant
+    On Error Resume Next
+    Set v = drw.GetFirstView
+    If Not v Is Nothing Then Set v = v.GetNextView
+    Do While Not v Is Nothing
+        If v.GetDisplayDimensionCount > 0 Then
+            If Not IsOrtho(v, kH, kV) Then
+                model.ClearSelection2 True
+                picked = 0
+                Set dd = v.GetFirstDisplayDimension5
+                Do While Not dd Is Nothing
+                    If dd.GetAnnotation.Select3(True, Nothing) Then picked = picked + 1
+                    Set dd = dd.GetNext5
+                Loop
+                If picked > 0 Then model.EditDelete
+            End If
+        End If
+        Set v = v.GetNextView
+    Loop
+    model.ClearSelection2 True
+End Sub
+
+
+Sub AppInit(ByVal macroName As String)
+    appAuto = False
+    Set appJob = CreateObject("Scripting.Dictionary")
+    appJob.CompareMode = 1
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object, ln As String, k As Long
+    Set f = CreateObject("Scripting.FileSystemObject")
+    p = f.BuildPath(Environ("TEMP"), "MontajEditor_is.txt")
+    If Not f.FileExists(p) Then Exit Sub
+    Set ts = f.OpenTextFile(p, 1, False, -1)
+    If ts Is Nothing Then Exit Sub
+    Do While Not ts.AtEndOfStream
+        ln = ts.ReadLine
+        k = InStr(ln, "=")
+        If k > 1 Then appJob(Trim(Left(ln, k - 1))) = Mid(ln, k + 1)
+    Loop
+    ts.Close
+    If StrComp(AppVal("MACRO", ""), macroName, vbTextCompare) <> 0 Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    f.DeleteFile p, True
+    If Format(Now, "yyyymmddhhnnss") > AppVal("EXPIRES", "0") Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    appAuto = True
+    AppWrite "status=started", False
+End Sub
+
+' Is dosyasindaki deger (yoksa varsayilan)
+Function AppVal(ByVal k As String, ByVal def As String) As String
+    AppVal = def
+    If appJob Is Nothing Then Exit Function
+    If appJob.Exists(k) Then AppVal = appJob(k)
+End Function
+
+' Sonuc dosyasina satir ekler (UTF-16)
+Sub AppWrite(ByVal s As String, ByVal append As Boolean)
+    If Not appAuto Then Exit Sub
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object
+    p = AppVal("RESULT", "")
+    If p = "" Then Exit Sub
+    Set f = CreateObject("Scripting.FileSystemObject")
+    If append And f.FileExists(p) Then
+        Set ts = f.OpenTextFile(p, 8, True, -1)
+    Else
+        Set ts = f.CreateTextFile(p, True, True)
+    End If
+    If ts Is Nothing Then Exit Sub
+    ts.WriteLine s
+    ts.Close
+End Sub
+
+' MsgBox yerine. Otomatik modda mesaj sonuca yazilir ve autoAns doner.
+Function AppMsg(ByVal prompt As String, Optional ByVal buttons As Long = 0, Optional ByVal title As String = "", Optional ByVal autoAns As Long = 1) As Long
+    If appAuto Then
+        AppWrite "msg=" & Replace(Replace(prompt, vbCrLf, "\n"), vbLf, "\n"), True
+        AppMsg = autoAns
+    Else
+        AppMsg = MsgBox(prompt, buttons, title)
+    End If
+End Function
+
+' InputBox yerine. Otomatik modda is dosyasindaki key degeri doner.
+Function AppText(ByVal prompt As String, ByVal title As String, ByVal def As String, ByVal key As String) As String
+    If appAuto Then
+        AppText = AppVal(key, def)
+    Else
+        AppText = InputBox(prompt, title, def)
+    End If
+End Function
+
+' Is dosyasindaki OPT.<ANAHTAR>=deger satirlarini ayar sozlugune yazar
+Sub AppOverlay(o As Object)
+    If Not appAuto Then Exit Sub
+    Dim k As Variant
+    For Each k In appJob.Keys
+        If UCase(Left(CStr(k), 4)) = "OPT." Then o(UCase(Mid(CStr(k), 5))) = appJob(k)
+    Next
+End Sub
+
+' Makro sonu: durum ve rapor dosyasi
+Sub AppDone(ByVal status As String, Optional ByVal report As String = "")
+    If report <> "" Then AppWrite "report=" & report, True
+    AppWrite "status=" & status, True
+End Sub
+
+' Evet/Hayir sorusunun otomatik cevabi: is dosyasinda key = yesValue ise Evet, degilse Hayir
+Function AppYN(ByVal key As String, ByVal yesValue As String, ByVal def As String) As Long
+    If StrComp(AppVal(key, def), yesValue, vbTextCompare) = 0 Then AppYN = vbYes Else AppYN = vbNo
+End Function

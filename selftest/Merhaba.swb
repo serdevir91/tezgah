@@ -1,0 +1,12 @@
+' Merhaba.swb - TEZGAH eklentisi oz-test makrosu.
+' Yalnizca %TEMP%\Tezgah_merhaba.txt dosyasina "ok" yazar; baska hicbir sey yapmaz.
+' Oz-test bu makroyu farkli modul adlariyla calistirip RunMacro2 icin dogru adi bulur.
+Option Explicit
+
+Sub main()
+    Dim f As Integer
+    f = FreeFile
+    Open Environ("TEMP") & "\Tezgah_merhaba.txt" For Output As #f
+    Print #f, "ok"
+    Close #f
+End Sub

@@ -1,0 +1,1781 @@
+' LamaAyir.swb
+' Adinda "lama" gecen parcalarin ve govdelerin (lama, yassi cubuk) her birini ayri SLDPRT ve STEP
+' olarak cikarir: her farkli lama olcusu ve boyu bir dosya takimi olur, Lamalar klasorunde toplanir.
+'   - Dosya adi otomatik: Lama + genislik x kalinlik + malzeme + boy + adet, ornek Lama_10x5_S235JR_L250_4adet.SLDPRT
+'   - Olcu ve boy govdenin geometrisinden okunur (en uzun kenar = boy, sonra genislik, kalinlik).
+'   - Ayni olcu + ayni boy + ayni delik/kesim (hacim) tek dosya olur, adet sayilir.
+'   - Lama, boyu X ekseni boyunca, ucu orijinde, genis yuzu yere bakacak sekilde yatirilir (istege bagli).
+'   - Kapsam: acik parca, acik montajdaki tum parcalar (adetleriyle) ya da klasor.
+'   - Kaynak parcalar degismez; cikan parcalar bagimsiz (baglantisiz) govdedir.
+'   - Profiller (Structural Member) icin ProfilAyir.swb kullanilir; burada atlanir.
+' Calistirma: montaji ac, Tools > Macro > Run > *.swb > bu dosya.
+
+Option Explicit
+
+Const swDocPART As Long = 1
+Const swDocASSEMBLY As Long = 2
+Const swOpenDocOptions_Silent As Long = 1
+Const swSolidBody As Long = 0
+Const swDefaultTemplatePart As Long = 8
+Const swSaveAsCurrentVersion As Long = 0
+Const swSaveAsOptions_Silent As Long = 1
+Const swCustomInfoText As Long = 30
+Const swCustomPropertyReplaceValue As Long = 2
+Const swCreateFeatureBodyCheck As Long = 1
+Const REG_APP As String = "SWMacros"
+Const REG_SEC As String = "LamaAyir"
+
+Dim swApp As Object
+Dim fso As Object
+Dim opt As Object
+Dim defs As Object
+Dim skipDirs As Variant
+Dim MACRO_TITLE As String
+Dim doc As Object
+Dim actKind As Long            ' 0 yok, 1 parca, 2 montaj
+Dim actName As String
+
+Dim uses As Object             ' parca yolu -> Dictionary(konfig -> adet)
+Dim useOrder As Collection
+Dim notWM As Collection        ' profil (yapisal eleman) olmayan parcalar
+Dim others As Collection       ' profil olmayan govdeler (sac, lama, kapak...)
+Dim errLog As String
+Dim outRoot As String, prtDir As String, stpDir As String, tplPath As String
+
+' Gruplar: anahtar -> deger
+Dim gOrder As Collection       ' anahtarlar (bulunma sirasi)
+Dim gQty As Object             ' adet
+Dim gBase As Object            ' dosya adi (adetsiz)
+Dim gInfo As Object            ' Array(tip, olcu, boy mm, malzeme, kaynak parca, boy kaynagi, durum, govde)
+Dim gFinal As Object           ' son dosya adi (uzantisiz)
+Dim usedNames As Object
+Dim matDb As Object           ' malzeme adi -> malzeme veritabani
+Dim nOk As Long, nFail As Long, nPcs As Long
+Dim izPath As String           ' adim gunlugu (cokme olursa son adim burada kalir)
+Dim curAligned As Boolean       ' kaydedilen kopya X eksenine yatirildi mi
+Dim safeMode As Boolean        ' onceki calisma coktuyse: hizalama yok, govde kontrolu yok
+
+' ================= UYGULAMADAN CALISTIRMA (Montaj Editoru) =================
+' Uygulama makroyu calistirmadan once %TEMP%\MontajEditor_is.txt is dosyasini yazar
+' (UTF-16, satir basina ANAHTAR=deger). MACRO bu makronun adi ve EXPIRES gecmemisse
+' makro OTOMATIK modda calisir: pencere ve soru kutusu acmaz, degerleri is dosyasindan alir,
+' mesajlari RESULT dosyasina yazar. Is dosyasi okununca silinir. Elle calistirmada hicbir sey degismez.
+Dim appAuto As Boolean
+Dim appJob As Object
+
+Sub main()
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    MACRO_TITLE = TR("Lama ay{i}r (SLDPRT + STEP)")
+    AppInit "LamaAyir"
+    errLog = ""
+    On Error GoTo MainCrash
+    If Not CheckLastRun() Then Exit Sub
+    Iz "BASLADI SolidWorks " & swApp.RevisionNumber
+
+    Set doc = swApp.ActiveDoc
+    actKind = 0: actName = ""
+    If Not doc Is Nothing Then
+        If doc.GetType = swDocPART Then actKind = 1
+        If doc.GetType = swDocASSEMBLY Then actKind = 2
+        If actKind > 0 Then actName = doc.GetTitle
+        If actKind > 0 And doc.GetPathName = "" Then
+            AppMsg TR("A{c}{i}k belge kaydedilmemi{s}. {O}nce kaydet, sonra makroyu yeniden {c}al{i}{s}t{i}r."), vbExclamation, MACRO_TITLE
+            AppDone "error"
+            Exit Sub
+        End If
+    End If
+
+    InitDefaults
+    LoadOpt
+    AppOverlay opt
+    If OptTxt("FOLDER") = "" And actKind > 0 Then opt("FOLDER") = fso.GetParentFolderName(doc.GetPathName)
+    If actKind = 0 Then opt("SCOPE") = "folder"
+
+    Dim r As Integer
+    If appAuto Then r = 1 Else r = ShowSettings()
+    If r = 0 Then Exit Sub
+    If r = -1 Then
+        If Not OldPrompts() Then Exit Sub
+    End If
+    If Not appAuto Then SaveSettings
+    skipDirs = Split(OptTxt("SKIPDIRS"), ";")
+    If OptTxt("LAMAKEY") = "" Then
+        AppMsg TR("Lama anahtar kelimesi bo{s}. Genel sekmesine bir kelime yaz ({o}rnek: lama)."), vbExclamation, MACRO_TITLE
+        AppDone "error"
+        Exit Sub
+    End If
+    If safeMode Then opt("ALIGN") = "0"
+    Iz "ayarlar: kapsam=" & opt("SCOPE") & " hizala=" & opt("ALIGN") & " guvenli=" & safeMode
+
+    If Not OptOn("SAVEPRT") And Not OptOn("SAVESTEP") Then
+        AppMsg TR("SLDPRT ve STEP ikisi de kapal{i}, kaydedilecek bir {s}ey yok."), vbExclamation, MACRO_TITLE
+        AppDone "error"
+        Exit Sub
+    End If
+
+    ' Parca sablonu
+    tplPath = OptTxt("TEMPLATE")
+    If tplPath = "" Then tplPath = swApp.GetUserPreferenceStringValue(swDefaultTemplatePart)
+    If tplPath = "" Or Not fso.FileExists(tplPath) Then
+        AppMsg TR("Par{c}a {s}ablonu bulunamad{i}: ") & tplPath & vbCrLf & TR("Ayarlar > Di{g}er sekmesinden bir .prtdot se{c} ya da SolidWorks Se{c}enekler > Varsay{i}lan {S}ablonlar'{i} ayarla."), vbExclamation, MACRO_TITLE
+        AppDone "error"
+        Exit Sub
+    End If
+
+    Set uses = CreateObject("Scripting.Dictionary")
+    uses.CompareMode = 1
+    Set useOrder = New Collection
+    Set notWM = New Collection
+    Set others = New Collection
+    Set gOrder = New Collection
+    Set gQty = CreateObject("Scripting.Dictionary"): gQty.CompareMode = 1
+    Set gBase = CreateObject("Scripting.Dictionary"): gBase.CompareMode = 1
+    Set gInfo = CreateObject("Scripting.Dictionary"): gInfo.CompareMode = 1
+    Set gFinal = CreateObject("Scripting.Dictionary"): gFinal.CompareMode = 1
+    Set usedNames = CreateObject("Scripting.Dictionary"): usedNames.CompareMode = 1
+    Set matDb = CreateObject("Scripting.Dictionary"): matDb.CompareMode = 1
+
+    ' Cikti klasoru
+    Dim baseDir As String
+    If opt("SCOPE") = "folder" Or actKind = 0 Then
+        If Not fso.FolderExists(OptTxt("FOLDER")) Then
+            AppMsg TR("Klas{o}r bulunamad{i}: ") & OptTxt("FOLDER"), vbExclamation, MACRO_TITLE
+            AppDone "error"
+            Exit Sub
+        End If
+        baseDir = OptTxt("FOLDER")
+    Else
+        baseDir = fso.GetParentFolderName(doc.GetPathName)
+    End If
+    outRoot = OptTxt("OUTDIR")
+    If outRoot = "" Then outRoot = fso.BuildPath(baseDir, "Lamalar")
+    If OptOn("SPLIT") Then
+        prtDir = fso.BuildPath(outRoot, "SLDPRT")
+        stpDir = fso.BuildPath(outRoot, "STEP")
+    Else
+        prtDir = outRoot: stpDir = outRoot
+    End If
+    If Not MakeDir(outRoot) Or Not MakeDir(prtDir) Or Not MakeDir(stpDir) Then
+        AppMsg TR("{C}{i}kt{i} klas{o}r{u} olu{s}turulamad{i}: ") & outRoot, vbExclamation, MACRO_TITLE
+        AppDone "error"
+        Exit Sub
+    End If
+
+    ' Kullanilan parcalar
+    If opt("SCOPE") = "folder" Or actKind = 0 Then
+        ScanFolder fso.GetFolder(baseDir)
+    ElseIf actKind = 2 Then
+        On Error Resume Next
+        doc.ResolveAllLightWeightComponents False
+        On Error GoTo MainCrash
+        WalkAsm doc.ConfigurationManager.ActiveConfiguration.GetRootComponent3(True)
+    Else
+        AddUse doc.GetPathName, doc.ConfigurationManager.ActiveConfiguration.Name, 1
+    End If
+    If useOrder.Count = 0 Then
+        AppMsg TR("{I}{s}lenecek par{c}a bulunamad{i}."), vbInformation, MACRO_TITLE
+        AppDone "ok"
+        Exit Sub
+    End If
+
+    If OptOn("CLEAN") Then CleanOut baseDir
+    Dim i As Long
+    Iz useOrder.Count & " parca bulundu"
+    For i = 1 To useOrder.Count
+        Iz "PARCA " & i & "/" & useOrder.Count & ": " & CStr(useOrder(i))
+        ProcessPart CStr(useOrder(i))
+    Next
+    On Error Resume Next
+    If Not doc Is Nothing Then
+        Dim ea As Long
+        swApp.ActivateDoc3 doc.GetTitle, False, 1, ea
+    End If
+    On Error GoTo MainCrash
+
+    If gOrder.Count = 0 Then
+        Dim rp0 As String
+        rp0 = WriteOut()
+        Iz "BITTI (lama yok)"
+        AppMsg TR("Ad{i}nda """) & OptTxt("LAMAKEY") & TR(""" ge{c}en par{c}a ya da g{o}vde bulunamad{i}. Ayr{i} lama par{c}alar{i} i{c}in makroyu montajda {c}al{i}{s}t{i}r.") & IIf(rp0 <> "", vbCrLf & vbCrLf & "Rapor: " & rp0, ""), vbExclamation, MACRO_TITLE
+        AppDone "ok", rp0
+        Exit Sub
+    End If
+
+    Iz "adlandirma"
+    FinalNames
+    Dim rp As String, cs As String, msg As String
+    If OptOn("CSV") Then cs = WriteCsv()
+    rp = WriteOut()
+    msg = gOrder.Count & TR(" farkl{i} lama, toplam ") & nPcs & TR(" par{c}a.") & vbCrLf
+    msg = msg & nOk & TR(" dosya tak{i}m{i} kaydedildi.")
+    If nFail > 0 Then msg = msg & vbCrLf & nFail & TR(" lamada hata oldu (raporda).")
+    If others.Count > 0 Then msg = msg & vbCrLf & others.Count & TR(" g{o}vde lama de{g}il (atland{i}, raporda).")
+    If notWM.Count > 0 Then msg = msg & vbCrLf & notWM.Count & TR(" par{c}ada lama yok (atland{i}).")
+    msg = msg & vbCrLf & vbCrLf & TR("Klas{o}r: ") & outRoot
+    If cs <> "" Then msg = msg & vbCrLf & TR("Lama listesi: ") & cs
+    If rp <> "" Then msg = msg & vbCrLf & "Rapor: " & rp
+    Iz "BITTI"
+    AppMsg msg, vbInformation, MACRO_TITLE
+    AppDone "ok", rp
+    Exit Sub
+MainCrash:
+    LogErr "makro", "MAKRO HATASI " & Err.Number & ": " & Err.Description
+    Resume CrashOut
+CrashOut:
+    On Error Resume Next
+    Dim rpc As String
+    If outRoot = "" Then outRoot = TempPath("")
+    rpc = WriteOut()
+    If rpc <> "" Then rpc = vbCrLf & vbCrLf & "Rapor: " & rpc
+    Iz "BITTI (makro hatasi)"
+    AppMsg TR("Makro hata verdi:") & vbCrLf & errLog & rpc, vbCritical, MACRO_TITLE
+    AppDone "error", rpc
+End Sub
+
+Sub LogErr(ByVal where As String, ByVal msg As String)
+    errLog = errLog & "  " & Format(Now, "hh:nn:ss") & "  " & where & ": " & msg & vbCrLf
+    Iz "HATA " & where & ": " & msg
+End Sub
+
+' Adim gunlugu: her satir yazilip dosya kapatilir, SolidWorks coktugunde son adim dosyada kalir
+Sub Iz(ByVal m As String)
+    Dim ts As Object
+    If izPath = "" Then Exit Sub
+    On Error Resume Next
+    Set ts = fso.OpenTextFile(izPath, 8, True, -1)
+    If Not ts Is Nothing Then
+        ts.WriteLine Format(Now, "hh:nn:ss") & "  " & m
+        ts.Close
+    End If
+End Sub
+
+' Onceki calisma "BITTI" yazmadan kaldiysa SolidWorks cokmustur: son adimlari goster, guvenli mod sor
+Function CheckLastRun() As Boolean
+    Dim ts As Object, txt As String, lines As Variant, i As Long, tail As String, keep As String
+    CheckLastRun = True
+    safeMode = False
+    izPath = TempPath("LamaAyir_iz.txt")
+    keep = TempPath("LamaAyir_cokme.txt")
+    On Error Resume Next
+    If fso.FileExists(izPath) Then
+        Set ts = fso.OpenTextFile(izPath, 1, False, -1)
+        txt = ts.ReadAll
+        ts.Close
+        If InStr(txt, "BITTI") = 0 And Len(txt) > 0 Then
+            fso.CopyFile izPath, keep, True
+            lines = Split(Replace(txt, vbCr, ""), vbLf)
+            tail = ""
+            For i = UBound(lines) - 12 To UBound(lines)
+                If i >= 0 Then
+                    If lines(i) <> "" Then tail = tail & lines(i) & vbCrLf
+                End If
+            Next
+            Select Case AppMsg(TR("{O}nceki {c}al{i}{s}t{i}rmada SolidWorks {s}u ad{i}mda kapand{i}:") & vbCrLf & vbCrLf & tail & vbCrLf & _
+                    TR("G{u}nl{u}k: ") & keep & vbCrLf & vbCrLf & _
+                    TR("G{u}venli modda (lama yat{i}rma ve g{o}vde kontrol{u} kapal{i}) devam edilsin mi?") & vbCrLf & _
+                    TR("Evet = g{u}venli mod, Hay{i}r = normal, {I}ptal = {c}{i}k"), vbYesNoCancel + vbExclamation, MACRO_TITLE, vbYes)
+                Case vbYes: safeMode = True
+                Case vbNo: safeMode = False
+                Case Else: CheckLastRun = False
+            End Select
+        End If
+        fso.DeleteFile izPath, True
+    End If
+    On Error GoTo 0
+End Function
+
+' ================= AYARLAR =================
+Sub InitDefaults()
+    Set defs = CreateObject("Scripting.Dictionary")
+    defs.CompareMode = 1
+    defs("SCOPE") = "active"
+    defs("FOLDER") = ""
+    defs("SUBFOLDERS") = "1"
+    defs("SKIPDIRS") = ""
+    defs("LAMAKEY") = "lama"
+    defs("OUTDIR") = ""
+    defs("SPLIT") = "1"
+    defs("SAVEPRT") = "1"
+    defs("SAVESTEP") = "1"
+    defs("CLEAN") = "0"
+    defs("NAMETYPE") = "1"
+    defs("NAMEMAT") = "1"
+    defs("NAMEQTY") = "1"
+    defs("NAMENO") = "0"
+    defs("LENDEC") = "1"
+    defs("ALIGN") = "1"
+    defs("TEMPLATE") = ""
+    defs("CSV") = "1"
+    defs("REPORT") = "1"
+End Sub
+
+Function ShowSettings() As Integer
+    Dim s As String, ps As String, res As String, a As String
+    ShowSettings = -1
+    On Error GoTo Fail
+    ps = TempPath("LamaAyir_ayar.ps1")
+    res = TempPath("LamaAyir_ayar.txt")
+    If fso.FileExists(res) Then fso.DeleteFile res, True
+
+    If actKind = 2 Then
+        a = TR("A{c}{i}k montaj: ") & actName
+    ElseIf actKind = 1 Then
+        a = TR("A{c}{i}k par{c}a: ") & actName
+    Else
+        a = TR("A{c}{i}k montaj/par{c}a (yok)")
+    End If
+    s = ""
+    PsHead s, res, TR("Ad{i}nda lama ge{c}en par{c}alar{i} ve g{o}vdeleri ayr{i} SLDPRT ve STEP olarak, {o}l{c}{u} ve boy ad{i}yla kaydeder. Se{c}imler hat{i}rlan{i}r.")
+    AddRaw s, "$ACTNAME = " & PsQ(a)
+    If actKind > 0 Then AddLn s, "$HASACT = $true" Else AddLn s, "$HASACT = $false"
+    AddLn s, "$KEEP = @('FOLDER', 'SCOPE', 'TEMPLATE', 'OUTDIR')"
+    AddLn s, "function Sync { $isF = ((GetVal 'SCOPE') -eq 'folder'); En 'FOLDER' $isF; En 'SUBFOLDERS' $isF; En 'SKIPDIRS' ($isF -and $C['SUBFOLDERS'].Checked) }"
+
+    ' --- Sekme 1: Genel ---
+    AddLn s, "$p = NewTab 'Genel'"
+    AddLn s, "Sec $p 'Hangi par{c}alar'"
+    AddLn s, "Radio $p 'SCOPE' 'Kapsam' @(@('active', $ACTNAME), @('folder', 'Klas{o}rdeki t{u}m par{c}alar')) 'A{c}{i}k par{c}a: o par{c}an{i}n lama g{o}vdeleri. A{c}{i}k montaj: montajdaki (alt montajlar dahil) t{u}m lama par{c}alar{i}, montajdaki adetleriyle. Klas{o}r: klas{o}rdeki t{u}m .SLDPRT dosyalar{i}.'"
+    AddLn s, "if (-not $HASACT) { $R['SCOPE'][0].Enabled = $false; $R['SCOPE'][1].Checked = $true }"
+    AddLn s, "Txt $p 'FOLDER' 'Par{c}a klas{o}r{u}' 'Bu klas{o}rdeki par{c}alar i{s}lenir.' 'folder'"
+    AddLn s, "Chk $p 'SUBFOLDERS' 'Alt klas{o}rleri de tara' ''"
+    AddLn s, "Txt $p 'SKIPDIRS' 'Atlanacak klas{o}rler' 'Ad{i}nda bu kelimelerden biri ge{c}en alt klas{o}rler atlan{i}r. Noktal{i} virg{u}lle ay{i}r, {o}rnek: Eski;Yedek.'"
+    AddLn s, "Sec $p 'Lama'"
+    AddLn s, "Txt $p 'LAMAKEY' 'Lama anahtar kelimesi' 'Par{c}a ya da g{o}vde ad{i}nda bu kelime ge{c}en g{o}vdeler lama olarak {c}{i}kar (b{u}y{u}k/k{u}{c}{u}k harf fark etmez). Birden fazla kelime i{c}in noktal{i} virg{u}lle ay{i}r, {o}rnek: lama;braket.' '' 300"
+
+    ' --- Sekme 2: Cikti ---
+    AddLn s, "$p = NewTab '{C}{i}kt{i}'"
+    AddLn s, "Txt $p 'OUTDIR' '{C}{i}kt{i} klas{o}r{u} (bo{s} = Lamalar)' 'Bo{s} b{i}rak{i}l{i}rsa par{c}an{i}n ya da montaj{i}n yan{i}nda Lamalar klas{o}r{u} a{c}{i}l{i}r.' 'folder'"
+    AddLn s, "Chk $p 'SAVEPRT' 'SLDPRT kaydet' ''"
+    AddLn s, "Chk $p 'SAVESTEP' 'STEP kaydet' 'STEP s{u}r{u}m{u} (AP203/AP214) SolidWorks Se{c}enekler > D{i}{s}a aktar ayar{i}ndan gelir.'"
+    AddLn s, "Chk $p 'SPLIT' 'SLDPRT ve STEP ayr{i} klas{o}rlere (Lamalar\SLDPRT, Lamalar\STEP)' 'Kapal{i}ysa ikisi ayn{i} klas{o}re yaz{i}l{i}r.'"
+    AddLn s, "Chk $p 'CLEAN' 'Ba{s}lamadan {o}nce eski SLDPRT/STEP dosyalar{i}n{i} sil' 'Sadece {c}{i}kt{i} klas{o}r{u}ndeki .SLDPRT, .STEP ve .STP dosyalar{i} silinir. Adet de{g}i{s}ince eski adl{i} dosyalar kalmas{i}n diye. {C}{i}kt{i} klas{o}r{u} model klas{o}r{u}nse a{c}ma.'"
+    AddLn s, "Sec $p 'Dosya ad{i}'"
+    AddLn s, "Desc $p '{O}l{c}{u} ve boy her zaman yaz{i}l{i}r: 10x5_L250. A{s}a{g}{i}dakiler eklenebilir.'"
+    AddLn s, "Chk $p 'NAMETYPE' 'Ba{s}a Lama yaz (Lama_10x5_L250)' ''"
+    AddLn s, "Chk $p 'NAMEMAT' 'Malzemeyi ekle (Lama_10x5_S235JR_L250)' 'Malzeme par{c}adaki g{o}vdeden okunur. Malzeme atanmam{i}{s}sa yaz{i}lmaz.'"
+    AddLn s, "Chk $p 'NAMEQTY' 'Adedi ekle (..._L250_4adet)' 'Ayn{i} {o}l{c}{u}, ayn{i} boy ve ayn{i} delik/kesim olan lamalar tek dosya olur. Montaj modunda bile{s}en adetleri {c}arp{i}l{i}r.'"
+    AddLn s, "Chk $p 'NAMENO' 'S{i}ra numaras{i} ekle (L01_...)' 'Liste {o}l{c}{u} ve boya g{o}re s{i}ralan{i}r.'"
+    AddLn s, "Txt $p 'LENDEC' 'Boyda ondal{i}k hane' '0 = 250, 1 = 252.5. Sondaki s{i}f{i}rlar yaz{i}lmaz.' '' 60"
+
+    ' --- Sekme 3: Diger ---
+    AddLn s, "$p = NewTab 'Di{g}er'"
+    AddLn s, "Chk $p 'ALIGN' 'Lamay{i} X eksenine yat{i}r' '{C}{i}kan par{c}ada lama boyu X ekseni boyunca, ucu orijinde, geni{s} y{u}z{u} yere bakar. Kapal{i}ysa montajdaki konumunda kal{i}r. Boy her durumda geometriden {o}l{c}{u}l{u}r.'"
+    AddLn s, "Txt $p 'TEMPLATE' 'Par{c}a {s}ablonu (bo{s} = SolidWorks varsay{i}lan{i})' 'Yeni par{c}alar bu {s}ablonla a{c}{i}l{i}r (.prtdot).' 'Par{c}a {s}ablonu (*.prtdot)|*.prtdot'"
+    AddLn s, "Chk $p 'CSV' 'Lama listesi (Lama_listesi.csv)' 'Dosya, {o}l{c}{u}, boy, adet, malzeme listesi; Excel ile a{c}{i}l{i}r. Kesimhane i{c}in.'"
+    AddLn s, "Chk $p 'REPORT' 'Rapor dosyas{i} olu{s}tur' '{C}{i}kt{i} klas{o}r{u}ne LamaAyir_rapor.txt yaz{i}l{i}r. Hata olursa her zaman yaz{i}l{i}r.'"
+
+    ' --- Dugmeler ---
+    AddLn s, "foreach ($rb in $R['SCOPE']) { $rb.Add_CheckedChanged({ Sync }) }"
+    AddLn s, "$C['SUBFOLDERS'].Add_CheckedChanged({ Sync })"
+    AddLn s, "Sync"
+    AddLn s, "$bOk.Add_Click({"
+    AddLn s, "  if ((GetVal 'SCOPE') -eq 'folder') { $fo = GetVal 'FOLDER'; if (-not $fo -or -not (Test-Path -LiteralPath $fo -PathType Container)) { $tabs.SelectedIndex = 0; Warn 'Klas{o}r bulunamad{i}. Genel sekmesinden ge{c}erli bir klas{o}r se{c}.'; return } } elseif (-not $HASACT) { $tabs.SelectedIndex = 0; Warn 'SolidWorks te a{c}{i}k par{c}a ya da montaj yok. Klas{o}r se{c}.'; return }"
+    AddLn s, "  if (-not $C['SAVEPRT'].Checked -and -not $C['SAVESTEP'].Checked) { $tabs.SelectedIndex = 1; Warn 'SLDPRT ya da STEP se{c}eneklerinden en az birini a{c}.'; return }"
+    AddLn s, "  $n = Num 'LENDEC'; if ($null -eq $n -or $n -lt 0 -or $n -gt 3) { $tabs.SelectedIndex = 1; Warn 'Boyda ondal{i}k hane 0 ile 3 aras{i}nda olmal{i}.'; return }"
+    AddLn s, "  $tp = GetVal 'TEMPLATE'; if ($tp -and -not (Test-Path -LiteralPath $tp -PathType Leaf)) { $tabs.SelectedIndex = 2; Warn 'Par{c}a {s}ablonu bulunamad{i}. Bo{s} b{i}rak ya da ge{c}erli bir .prtdot se{c}.'; return }"
+    AddLn s, "  Done"
+    AddLn s, "})"
+    PsTail s
+
+    ShowSettings = RunPs(s, ps, res)
+    Exit Function
+Fail:
+    ShowSettings = -1
+End Function
+
+Function OldPrompts() As Boolean
+    Dim t As String
+    OldPrompts = False
+    If actKind > 0 Then
+        Select Case AppMsg(TR("A{c}{i}k belgedeki lamalar m{i}? (Evet = ") & actName & TR(", Hay{i}r = klas{o}r se{c})"), vbYesNoCancel + vbQuestion, MACRO_TITLE, AppYN("OPT.SCOPE", "active", opt("SCOPE")))
+            Case vbYes: opt("SCOPE") = "active"
+            Case vbNo: opt("SCOPE") = "folder"
+            Case Else: Exit Function
+        End Select
+    End If
+    If opt("SCOPE") = "folder" Then
+        t = AppText(TR("Par{c}a klas{o}r{u} (alt klas{o}rler dahil):"), MACRO_TITLE, opt("FOLDER"), "OPT.FOLDER")
+        If t = "" Then Exit Function
+        opt("FOLDER") = t
+    End If
+    OldPrompts = True
+End Function
+
+
+' ================= ORTAK: AYARLAR =================
+Sub LoadOpt()
+    Dim k As Variant, v As String
+    Set opt = CreateObject("Scripting.Dictionary")
+    opt.CompareMode = 1
+    For Each k In defs.Keys
+        v = GetSetting(REG_APP, REG_SEC, CStr(k), Chr(1))
+        If v = Chr(1) Then v = defs(k) Else v = DecTxt(v)
+        opt(CStr(k)) = v
+    Next
+End Sub
+
+Sub SaveSettings()
+    Dim k As Variant
+    For Each k In defs.Keys
+        SaveSetting REG_APP, REG_SEC, CStr(k), EncTxt(opt(CStr(k)))
+    Next
+End Sub
+
+Function OptOn(key As String) As Boolean
+    OptOn = (opt(key) = "1")
+End Function
+
+Function OptTxt(key As String) As String
+    OptTxt = Trim(opt(key))
+End Function
+
+' Bos birakilan ad yerine fabrika degeri
+Function OptName(key As String) As String
+    OptName = Trim(opt(key))
+    If OptName = "" Then OptName = defs(key)
+End Function
+
+' Sayi ayari (virgul de kabul edilir); bossa fabrika degeri
+Function OptNum(key As String) As Double
+    Dim t As String
+    t = Replace(Trim(opt(key)), ",", ".")
+    If t = "" Then t = Replace(defs(key), ",", ".")
+    OptNum = Val(t)
+End Function
+
+' Kayit defterine Turkce harfleri bozmadan yazmak icin: g -> &#287;
+Function EncTxt(ByVal s As String) As String
+    Dim i As Long, c As String, n As Long, r As String
+    For i = 1 To Len(s)
+        c = Mid(s, i, 1)
+        n = AscW(c) And &HFFFF&
+        If n > 126 Or c = "&" Then r = r & "&#" & n & ";" Else r = r & c
+    Next
+    EncTxt = r
+End Function
+
+Function DecTxt(ByVal s As String) As String
+    Dim p As Long, q As Long, r As String, num As String
+    p = InStr(s, "&#")
+    Do While p > 0
+        q = InStr(p, s, ";")
+        If q = 0 Then Exit Do
+        num = Mid(s, p + 2, q - p - 2)
+        If num <> "" And num Like String(Len(num), "#") And Len(num) <= 5 Then
+            r = r & Left(s, p - 1) & ChrW(CLng(num))
+            s = Mid(s, q + 1)
+        Else
+            r = r & Left(s, p + 1)
+            s = Mid(s, p + 2)
+        End If
+        p = InStr(s, "&#")
+    Loop
+    DecTxt = r & s
+End Function
+
+' Turkce harf kodlari: {g}=g yumusak, {i}=noktasiz i, {I}=noktali I, {s}=s cedilla, {c}, {o}, {u}
+' (makro dosyasi duz ASCII kalsin diye)
+Function TR(ByVal s As String) As String
+    s = Replace(s, "{g}", ChrW(287)): s = Replace(s, "{G}", ChrW(286))
+    s = Replace(s, "{i}", ChrW(305)): s = Replace(s, "{I}", ChrW(304))
+    s = Replace(s, "{s}", ChrW(351)): s = Replace(s, "{S}", ChrW(350))
+    s = Replace(s, "{c}", ChrW(231)): s = Replace(s, "{C}", ChrW(199))
+    s = Replace(s, "{o}", ChrW(246)): s = Replace(s, "{O}", ChrW(214))
+    s = Replace(s, "{u}", ChrW(252)): s = Replace(s, "{U}", ChrW(220))
+    s = Replace(s, "{>}", ChrW(8594))
+    TR = s
+End Function
+
+' ================= ORTAK: AYAR PENCERESI (PowerShell / Windows Forms) =================
+' Baslik, yardimci fonksiyonlar, form, alt bar ve sekme olusturucu
+Sub PsHead(s As String, res As String, subtitle As String)
+    Dim k As Variant
+    AddLn s, "$ErrorActionPreference = 'Stop'"
+    AddRaw s, "$out = " & PsQ(res)
+    AddRaw s, "$T = " & PsQ(MACRO_TITLE)
+    AddLn s, "trap { [IO.File]::WriteAllText($out, ('ERR=' + $_.Exception.Message + ' (satir ' + $_.InvocationInfo.ScriptLineNumber + ')'), [Text.Encoding]::Unicode); exit 1 }"
+    AddLn s, "Add-Type -AssemblyName System.Windows.Forms"
+    AddLn s, "Add-Type -AssemblyName System.Drawing"
+    AddLn s, "[System.Windows.Forms.Application]::EnableVisualStyles()"
+    AddLn s, "$S = @{}; $D = @{}; $C = @{}; $R = @{}"
+    For Each k In defs.Keys
+        AddRaw s, "$S['" & k & "'] = " & PsQ(opt(CStr(k)))
+        AddRaw s, "$D['" & k & "'] = " & PsQ(defs(k))
+    Next
+    AddLn s, "$blue = [System.Drawing.Color]::FromArgb(31, 78, 121)"
+    AddLn s, "$gray = [System.Drawing.Color]::FromArgb(100, 100, 100)"
+    AddLn s, "$light = [System.Drawing.Color]::FromArgb(242, 245, 249)"
+    AddLn s, "$fN = New-Object System.Drawing.Font('Segoe UI', 9.5)"
+    AddLn s, "$fB = New-Object System.Drawing.Font('Segoe UI Semibold', 9.5)"
+    AddLn s, "$fD = New-Object System.Drawing.Font('Segoe UI', 8.75)"
+    AddLn s, "$fH = New-Object System.Drawing.Font('Segoe UI Semibold', 11)"
+    AddLn s, "function Pad($l, $t, $r, $b) { New-Object System.Windows.Forms.Padding($l, $t, $r, $b) }"
+    AddLn s, "function Sec($fl, $t) { $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.ForeColor = $blue; $l.Font = $fH; $l.Margin = (Pad 0 12 0 4); $fl.Controls.Add($l) }"
+    AddLn s, "function Desc($fl, $t) { $l = New-Object System.Windows.Forms.Label; $l.Text = ($t -replace '\|', [Environment]::NewLine); $l.AutoSize = $true; $l.MaximumSize = New-Object System.Drawing.Size(700, 0); $l.ForeColor = $gray; $l.Font = $fD; $l.Margin = (Pad 22 0 0 8); $fl.Controls.Add($l) }"
+    AddLn s, "function Chk($fl, $k, $t, $d) { $cb = New-Object System.Windows.Forms.CheckBox; $cb.Text = $t; $cb.AutoSize = $true; $cb.Font = $fB; $cb.Checked = ($S[$k] -eq '1'); $cb.Margin = (Pad 0 4 0 0); $fl.Controls.Add($cb); $C[$k] = $cb; if ($d) { Desc $fl $d } }"
+    AddLn s, "function Txt($fl, $k, $t, $d, $mode, $w) { if (-not $w) { $w = 590 }; $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.Font = $fB; $l.Margin = (Pad 0 6 0 2); $fl.Controls.Add($l); $row = New-Object System.Windows.Forms.FlowLayoutPanel; $row.AutoSize = $true; $row.WrapContents = $false; $row.Margin = (Pad 0 0 0 2); $tb = New-Object System.Windows.Forms.TextBox; $tb.Text = $S[$k]; $tb.Width = $w; $tb.Margin = (Pad 2 2 6 2); $row.Controls.Add($tb); if ($mode) { $b = New-Object System.Windows.Forms.Button; $b.Text = 'G{o}zat...'; $b.Width = 92; $b.Height = 26; $b.Tag = @{ tb = $tb; mode = $mode }; $b.Add_Click({ Browse $this.Tag.tb $this.Tag.mode }); $row.Controls.Add($b) }; $fl.Controls.Add($row); $C[$k] = $tb; if ($d) { Desc $fl $d } }"
+    AddLn s, "function Radio($fl, $k, $t, $opts, $d) { $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.Font = $fB; $l.Margin = (Pad 0 8 0 2); $fl.Controls.Add($l); $row = New-Object System.Windows.Forms.FlowLayoutPanel; $row.AutoSize = $true; $row.WrapContents = $false; $R[$k] = @(); foreach ($o in $opts) { $rb = New-Object System.Windows.Forms.RadioButton; $rb.Text = $o[1]; $rb.Tag = $o[0]; $rb.AutoSize = $true; $rb.Margin = (Pad 6 2 18 0); $rb.Checked = ($S[$k] -eq $o[0]); $row.Controls.Add($rb); $R[$k] += $rb }; if (-not ($R[$k] | Where-Object { $_.Checked })) { $R[$k][0].Checked = $true }; $fl.Controls.Add($row); if ($d) { Desc $fl $d } }"
+    AddLn s, "function Browse($tb, $mode) { if ($mode -eq 'folder') { $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Klas{o}r se{c}'; if ($tb.Text -and (Test-Path -LiteralPath $tb.Text)) { $d.SelectedPath = $tb.Text }; if ($d.ShowDialog($f) -eq 'OK') { $tb.Text = $d.SelectedPath } } else { $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = $mode; $p = $tb.Text.Trim([char]34); if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { $d.InitialDirectory = (Split-Path -Parent $p) } elseif ($C.ContainsKey('FOLDER') -and $C['FOLDER'].Text -and (Test-Path -LiteralPath $C['FOLDER'].Text)) { $d.InitialDirectory = $C['FOLDER'].Text }; if ($d.ShowDialog($f) -eq 'OK') { $tb.Text = $d.FileName } } }"
+    AddLn s, "function GetVal($k) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { if ($rb.Checked) { return [string]$rb.Tag } }; return '' }; $cb = $C[$k]; if ($null -eq $cb) { return [string]$S[$k] }; if ($cb -is [System.Windows.Forms.CheckBox]) { return [string][int]$cb.Checked }; return $cb.Text.Trim().Trim([char]34) }"
+    AddLn s, "function SetVal($k, $v) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { $rb.Checked = ([string]$rb.Tag -eq $v) }; return }; $cb = $C[$k]; if ($null -eq $cb) { return }; if ($cb -is [System.Windows.Forms.CheckBox]) { $cb.Checked = ($v -eq '1') } else { $cb.Text = $v } }"
+    AddLn s, "function En($k, $on) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { $rb.Enabled = $on }; return }; $cb = $C[$k]; if ($null -eq $cb) { return }; if ($cb -is [System.Windows.Forms.TextBox]) { $cb.Parent.Enabled = $on } else { $cb.Enabled = $on } }"
+    AddLn s, "function Num($k) { $t = (GetVal $k) -replace ',', '.'; $n = 0.0; if ([double]::TryParse($t, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return $n }; return $null }"
+    AddLn s, "function Warn($m) { [void][System.Windows.Forms.MessageBox]::Show($f, $m, $T, 'OK', 'Warning') }"
+    AddLn s, "function Done { $l = @('OK=1'); foreach ($k in @($S.Keys)) { $l += ($k + '=' + (GetVal $k)) }; [IO.File]::WriteAllText($out, ($l -join [Environment]::NewLine), [Text.Encoding]::Unicode); $f.Close() }"
+
+    ' --- Form, baslik, alt bar ---
+    AddLn s, "$f = New-Object System.Windows.Forms.Form"
+    AddLn s, "$f.Text = $T + ' - Ayarlar'"
+    AddLn s, "$f.ClientSize = New-Object System.Drawing.Size(800, 640)"
+    AddLn s, "$f.MinimumSize = New-Object System.Drawing.Size(720, 520)"
+    AddLn s, "$f.StartPosition = 'CenterScreen'"
+    AddLn s, "$f.TopMost = $true"
+    AddLn s, "$f.BackColor = [System.Drawing.Color]::White"
+    AddLn s, "$f.Font = $fN"
+    AddLn s, "$hd = New-Object System.Windows.Forms.Panel; $hd.Dock = 'Top'; $hd.Height = 74; $hd.BackColor = $blue"
+    AddLn s, "$h1 = New-Object System.Windows.Forms.Label; $h1.Text = $T; $h1.ForeColor = [System.Drawing.Color]::White; $h1.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 16); $h1.AutoSize = $true; $h1.Location = New-Object System.Drawing.Point(18, 8); $hd.Controls.Add($h1)"
+    AddLn s, "$h2 = New-Object System.Windows.Forms.Label; $h2.Text = " & PsQ(subtitle) & "; $h2.ForeColor = [System.Drawing.Color]::FromArgb(214, 228, 242); $h2.AutoSize = $true; $h2.Location = New-Object System.Drawing.Point(21, 46); $hd.Controls.Add($h2)"
+    AddLn s, "$ft = New-Object System.Windows.Forms.Panel; $ft.Size = New-Object System.Drawing.Size($f.ClientSize.Width, 60); $ft.Dock = 'Bottom'; $ft.BackColor = $light"
+    AddLn s, "$bDef = New-Object System.Windows.Forms.Button; $bDef.Text = 'Varsay{i}lanlar'; $bDef.Size = New-Object System.Drawing.Size(130, 34); $bDef.Location = New-Object System.Drawing.Point(16, 13); $ft.Controls.Add($bDef)"
+    AddLn s, "$bNo = New-Object System.Windows.Forms.Button; $bNo.Text = '{I}ptal'; $bNo.Size = New-Object System.Drawing.Size(110, 34); $bNo.Location = New-Object System.Drawing.Point(($f.ClientSize.Width - 256), 13); $bNo.Anchor = 'Top, Right'; $ft.Controls.Add($bNo)"
+    AddLn s, "$bOk = New-Object System.Windows.Forms.Button; $bOk.Text = 'Ba{s}lat'; $bOk.Size = New-Object System.Drawing.Size(126, 34); $bOk.Location = New-Object System.Drawing.Point(($f.ClientSize.Width - 142), 13); $bOk.Anchor = 'Top, Right'; $bOk.FlatStyle = 'Flat'; $bOk.FlatAppearance.BorderSize = 0; $bOk.BackColor = $blue; $bOk.ForeColor = [System.Drawing.Color]::White; $bOk.Font = $fB; $ft.Controls.Add($bOk)"
+    AddLn s, "$tabs = New-Object System.Windows.Forms.TabControl; $tabs.Dock = 'Fill'; $tabs.Padding = New-Object System.Drawing.Point(14, 6)"
+    AddLn s, "$f.Controls.Add($tabs); $f.Controls.Add($hd); $f.Controls.Add($ft); $tabs.BringToFront()"
+    AddLn s, "function NewTab($title) { $tp = New-Object System.Windows.Forms.TabPage; $tp.Text = $title; $tp.BackColor = [System.Drawing.Color]::White; $fl = New-Object System.Windows.Forms.FlowLayoutPanel; $fl.Dock = 'Fill'; $fl.FlowDirection = 'TopDown'; $fl.WrapContents = $false; $fl.AutoScroll = $true; $fl.Padding = (Pad 18 8 18 12); $tp.Controls.Add($fl); [void]$tabs.TabPages.Add($tp); return $fl }"
+End Sub
+
+' Varsayilanlar dugmesi, iptal, pencereyi gosterme. $KEEP = korunacak ayarlar, Sync = macroda tanimli
+Sub PsTail(s As String)
+    AddLn s, "Sync"
+    AddLn s, "$bDef.Add_Click({ if ([System.Windows.Forms.MessageBox]::Show($f, 'T{u}m ayarlar varsay{i}lana d{o}ns{u}n m{u}? Klas{o}r ve dosya yollar{i} korunur.', $T, 'YesNo', 'Question') -eq 'Yes') { foreach ($k in @($D.Keys)) { if ($KEEP -notcontains $k) { SetVal $k $D[$k] } }; Sync } })"
+    AddLn s, "$bNo.Add_Click({ $f.Close() })"
+    AddLn s, "$f.AcceptButton = $bOk"
+    AddLn s, "$f.CancelButton = $bNo"
+    AddLn s, "[void]$f.ShowDialog()"
+    AddLn s, "if (-not (Test-Path -LiteralPath $out)) { [IO.File]::WriteAllText($out, 'OK=0', [Text.Encoding]::Unicode) }"
+End Sub
+
+' Betigi yazar, calistirir, sonucu opt'a okur. 1 = Baslat, 0 = Iptal, -1 = acilamadi
+Function RunPs(s As String, ps As String, res As String) As Integer
+    Dim ts As Object, txt As String, k As Variant, v As String
+    RunPs = -1
+    On Error GoTo Fail
+    Set ts = fso.CreateTextFile(ps, True, True)      ' Unicode: Turkce harfler bozulmasin
+    ts.Write s
+    ts.Close
+    CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File " & Chr(34) & ps & Chr(34), 0, True
+
+    If Not fso.FileExists(res) Then Exit Function    ' PowerShell calismadi -> soru kutulari
+    Set ts = fso.OpenTextFile(res, 1, False, -1)
+    txt = ts.ReadAll
+    ts.Close
+    If KV(txt, "ERR") <> Chr(1) Then
+        AppMsg TR("Ayar penceresi a{c}{i}lamad{i}, sorularla devam edilecek.") & vbCrLf & vbCrLf & KV(txt, "ERR"), vbExclamation, MACRO_TITLE
+        Exit Function
+    End If
+    If KV(txt, "OK") <> "1" Then
+        RunPs = 0
+        Exit Function
+    End If
+    For Each k In defs.Keys
+        v = KV(txt, CStr(k))
+        If v <> Chr(1) Then opt(CStr(k)) = v
+    Next
+    RunPs = 1
+    Exit Function
+Fail:
+    RunPs = -1
+End Function
+
+' Gecici dosya yollari (TEMP klasoru)
+Function TempPath(fileName As String) As String
+    Dim tmp As String
+    tmp = Environ("TEMP")
+    If tmp = "" Then tmp = fso.GetSpecialFolder(2).Path
+    TempPath = fso.BuildPath(tmp, fileName)
+End Function
+
+Sub AddLn(s As String, ByVal lineText As String)
+    s = s & TR(lineText) & vbCrLf
+End Sub
+
+' Deger satirlari (yol vb.) harf kodu cevrilmeden
+Sub AddRaw(s As String, ByVal lineText As String)
+    s = s & lineText & vbCrLf
+End Sub
+
+Function PsQ(ByVal v As String) As String
+    PsQ = "'" & Replace(Replace(Replace(v, "'", "''"), ChrW(8217), "''"), ChrW(8216), "''") & "'"
+End Function
+
+' "ANAHTAR=deger" satirlarindan degeri okur; anahtar yoksa Chr(1)
+Function KV(txt As String, key As String) As String
+    Dim lines As Variant, i As Long, ln As String
+    KV = Chr(1)
+    lines = Split(Replace(txt, vbCr, ""), vbLf)
+    For i = 0 To UBound(lines)
+        ln = lines(i)
+        If Left(ln, 1) = ChrW(65279) Then ln = Mid(ln, 2)
+        If UCase(Left(ln, Len(key) + 1)) = UCase(key) & "=" Then
+            KV = Mid(ln, Len(key) + 2)
+            Exit Function
+        End If
+    Next
+End Function
+
+' ================= ORTAK: YARDIMCILAR =================
+Function SkipFolder(nm As String) As Boolean
+    Dim i As Long, w As String
+    SkipFolder = False
+    If Not IsArray(skipDirs) Then Exit Function
+    For i = 0 To UBound(skipDirs)
+        w = LCase(Trim(skipDirs(i)))
+        If w <> "" Then
+            If InStr(LCase(nm), w) > 0 Then
+                SkipFolder = True
+                Exit Function
+            End If
+        End If
+    Next
+End Function
+
+' Dizide ad var mi (buyuk/kucuk harf farksiz)
+Function InList(arr As Variant, nm As String) As Boolean
+    Dim i As Long
+    InList = False
+    If Not IsArray(arr) Then Exit Function
+    For i = LBound(arr) To UBound(arr)
+        If LCase(CStr(arr(i))) = LCase(nm) Then
+            InList = True
+            Exit Function
+        End If
+    Next
+End Function
+
+Function IsSavedAsm(d As Object) As Boolean
+    Dim t As Long, p As String
+    IsSavedAsm = False
+    If d Is Nothing Then Exit Function
+    On Error Resume Next
+    t = d.GetType
+    p = d.GetPathName
+    On Error GoTo 0
+    IsSavedAsm = (t = swDocASSEMBLY And p <> "")
+End Function
+
+' Rapor dosyasi (Unicode). Donus: yol ya da bos
+Function WriteReport(folder As String, fileName As String, txt As String) As String
+    Dim p As String, ts As Object
+    WriteReport = ""
+    On Error Resume Next
+    p = fso.BuildPath(folder, fileName)
+    Set ts = fso.CreateTextFile(p, True, True)
+    If Not ts Is Nothing Then
+        ts.Write txt
+        ts.Close
+        WriteReport = p
+    End If
+    On Error GoTo 0
+End Function
+
+Function Max2(a As Double, b As Double) As Double
+    If a > b Then Max2 = a Else Max2 = b
+End Function
+
+Function Min2(a As Double, b As Double) As Double
+    If a < b Then Min2 = a Else Min2 = b
+End Function
+
+' ================= PARCALARI TOPLA =================
+Sub AddUse(ByVal p As String, ByVal cfg As String, ByVal n As Long)
+    Dim d As Object
+    If p = "" Then Exit Sub
+    If Not uses.Exists(p) Then
+        Set d = CreateObject("Scripting.Dictionary")
+        d.CompareMode = 1
+        uses.Add p, d
+        useOrder.Add p
+    End If
+    Set d = uses(p)
+    If d.Exists(cfg) Then d(cfg) = d(cfg) + n Else d.Add cfg, n
+End Sub
+
+Sub WalkAsm(ByVal parent As Object)
+    Dim kids As Variant, i As Long, c As Object, p As String, cfg As String, ext As String
+    If parent Is Nothing Then Exit Sub
+    kids = parent.GetChildren
+    If Not IsArray(kids) Then Exit Sub
+    For i = 0 To UBound(kids)
+        Set c = kids(i)
+        If CompOk(c) Then
+            p = "": cfg = ""
+            On Error Resume Next
+            p = c.GetPathName
+            cfg = c.ReferencedConfiguration
+            On Error GoTo 0
+            ext = LCase(fso.GetExtensionName(p))
+            If ext = "sldasm" Then
+                WalkAsm c
+            ElseIf ext = "sldprt" Then
+                AddUse p, cfg, 1
+            End If
+        End If
+    Next
+End Sub
+
+Function CompOk(ByVal c As Object) As Boolean
+    Dim b As Boolean
+    CompOk = False
+    On Error Resume Next
+    b = False: b = c.IsSuppressed
+    If b Then Exit Function
+    b = False: b = c.ExcludeFromBOM
+    If b Then Exit Function
+    b = False: b = c.IsEnvelope
+    If b Then Exit Function
+    CompOk = True
+End Function
+
+Sub ScanFolder(ByVal fld As Object)
+    Dim f As Object, sf As Object
+    For Each f In fld.Files
+        If LCase(fso.GetExtensionName(f.Name)) = "sldprt" And Left(f.Name, 2) <> "~$" Then AddUse f.Path, "", 1
+    Next
+    If Not OptOn("SUBFOLDERS") Then Exit Sub
+    For Each sf In fld.SubFolders
+        If Not SkipFolder(sf.Name) And LCase(sf.Path) <> LCase(outRoot) Then ScanFolder sf
+    Next
+End Sub
+
+' Cikti klasorundeki eski SLDPRT/STEP dosyalari. Model klasoru ya da islenen parcalar asla silinmez
+Sub CleanOut(ByVal baseDir As String)
+    Dim dirs As Variant, i As Long, f As Object, ext As String
+    dirs = Array(prtDir, stpDir)
+    On Error Resume Next
+    For i = 0 To 1
+        If LCase(dirs(i)) = LCase(baseDir) Then
+            LogErr "temizle", "cikti klasoru model klasoruyle ayni, temizlenmedi: " & dirs(i)
+        ElseIf fso.FolderExists(dirs(i)) Then
+            For Each f In fso.GetFolder(dirs(i)).Files
+                ext = LCase(fso.GetExtensionName(f.Name))
+                If (ext = "sldprt" Or ext = "step" Or ext = "stp") And Not uses.Exists(f.Path) Then
+                    Err.Clear
+                    f.Delete True
+                    If Err.Number <> 0 Then LogErr "temizle", f.Name & " silinemedi (" & Err.Description & ")": Err.Clear
+                End If
+            Next
+        End If
+    Next
+    On Error GoTo 0
+End Sub
+
+' ================= PARCA ISLE =================
+Sub ProcessPart(ByVal p As String)
+    Dim md As Object, wasVis As Boolean, errs As Long, warns As Long, origCfg As String
+    Dim k As Variant, nm As String, cfg As String, n As Long
+
+    Set md = Nothing
+    wasVis = False
+    On Error Resume Next
+    Set md = swApp.GetOpenDocumentByName(p)
+    If Not md Is Nothing Then wasVis = md.Visible
+    Iz "  OpenDoc6"
+    Set md = swApp.OpenDoc6(p, swDocPART, swOpenDocOptions_Silent, "", errs, warns)
+    On Error GoTo 0
+    nm = fso.GetBaseName(p)
+    If md Is Nothing Then
+        LogErr nm, "OpenDoc6 hata " & errs
+        Exit Sub
+    End If
+    On Error Resume Next
+    swApp.ActivateDoc3 md.GetTitle, False, 1, errs
+    origCfg = md.ConfigurationManager.ActiveConfiguration.Name
+    On Error GoTo 0
+
+    For Each k In uses(p).Keys
+        cfg = CStr(k)
+        n = CLng(uses(p)(k))
+        If n < 1 Then n = 1
+        If cfg = "" Then cfg = origCfg
+        Iz "  konfigurasyon " & cfg
+        On Error Resume Next
+        If md.ConfigurationManager.ActiveConfiguration.Name <> cfg Then md.ShowConfiguration2 cfg
+        On Error GoTo 0
+        ProcessCfg md, p, cfg, n
+    Next
+
+    On Error Resume Next
+    If md.ConfigurationManager.ActiveConfiguration.Name <> origCfg Then md.ShowConfiguration2 origCfg
+    Iz "  parca kapat"
+    If Not wasVis Then swApp.CloseDoc md.GetTitle
+    On Error GoTo 0
+End Sub
+
+Sub ProcessCfg(ByVal md As Object, ByVal p As String, ByVal cfg As String, ByVal mult As Long)
+    Dim bodies As Variant, i As Long, n As Long, bd As Object, nm As String, where As String, nMem As Long
+    Dim isM() As Boolean, isL() As Boolean, lamaPart As Boolean, sw As Double, st As Double, pps() As String, cfs() As String, cuts() As Object
+    Dim pp As String, cf As String, cut As Object
+    Dim typ As String, sz As String, lenMM As Double, lenSrc As String, vol As Double, mat As String, cl As Double
+    Dim key As String, cb As Object, desc As String, pend As Collection, pe As Variant, xa As Variant, al As Boolean
+
+    nm = fso.GetBaseName(p)
+    On Error Resume Next
+    Iz "  GetBodies2"
+    bodies = md.GetBodies2(swSolidBody, False)
+    On Error GoTo 0
+    If Not IsArray(bodies) Then
+        notWM.Add nm & " [" & cfg & "]"
+        Exit Sub
+    End If
+    Iz "  " & (UBound(bodies) + 1) & " govde"
+    n = UBound(bodies) + 1
+    ReDim isM(n - 1): ReDim isL(n - 1): ReDim pps(n - 1): ReDim cfs(n - 1): ReDim cuts(n - 1)
+
+    ' Gecis 1a: lama = parca ya da govde adinda anahtar kelime gecen govde (yapisal eleman olsa da)
+    lamaPart = HasKey(nm)
+    For i = 0 To n - 1
+        isM(i) = False: pps(i) = "": cfs(i) = ""
+        Set cuts(i) = Nothing
+        isL(i) = (lamaPart Or HasKey(BodyName(bodies(i))))
+    Next
+
+    ' Gecis 1b: bilgiler ve gecici kopyalar (belgeler arasi gecis yok, govde isaretcileri bozulmaz)
+    Set pend = New Collection
+    nMem = 0
+    For i = 0 To n - 1
+        Set bd = bodies(i)
+        where = nm & " [" & cfg & "] " & BodyName(bd)
+        If Not isM(i) And Not isL(i) Then
+            others.Add nm & " [" & cfg & "]: " & BodyName(bd)
+        Else
+            nMem = nMem + 1
+            Iz "  GOVDE " & BodyName(bd) & ": ozellikler"
+            Set cut = cuts(i)
+            pp = pps(i): cf = cfs(i)
+            mat = BodyMat(md, bd, cfg)
+            vol = BodyVol(bd)
+
+            ' Boy ve yatirma donusumu: sadece asil govde okunur (gecici govde sorgulanmaz, SW 34.5 cokuyor)
+            lenMM = Measure(bd, where, xa, sw, st)
+            lenSrc = ""
+            If lenMM > 0 Then lenSrc = "geometri"
+            If isL(i) Then
+                ' Lama: olcu geometriden (genislik x kalinlik), kesim listesi yok
+                typ = "Lama"
+                sz = SecTxt(sw, st)
+                cl = 0
+            Else
+                desc = CutProp(cut, Array("DESCRIPTION", "Description", TR("A{C}IKLAMA"), "Aciklama"))
+                sz = SizeText(cf, pp, desc, cut)
+                typ = TypeText(pp, cf)
+                Iz "    kesim listesi boyu"
+                cl = CutLen(md, cut)
+            End If
+            If lenMM > 0 And cl > 0 Then
+                ' Kesim listesiyle karsilastir (kisa parcada eksen yanlis secilmis olabilir)
+                If Abs(lenMM - cl) > 0.5 Then
+                    LogErr where, "boy farkli: geometri " & Format(lenMM, "0.0") & " mm, kesim listesi " & Format(cl, "0.0") & " mm (kesim listesi kullanildi)"
+                    lenSrc = TR("kesim listesi (geometri ") & Format(lenMM, "0.0") & TR(", KONTROL ET)")
+                    lenMM = cl
+                Else
+                    lenSrc = "geometri = kesim listesi"
+                End If
+            ElseIf lenMM <= 0 And cl > 0 Then
+                lenMM = cl
+                lenSrc = "kesim listesi"
+            End If
+            If lenMM <= 0 Then
+                lenMM = BoxMax(bd)
+                If lenMM > 0 Then lenSrc = TR("kutu (yakla{s}{i}k, KONTROL ET)")
+            End If
+
+            key = LCase(typ & "|" & sz & "|" & Format(Round(lenMM, 1), "0.0") & "|" & Format(Round(vol * 1000000000# / 10, 0), "0") & "|" & mat)
+            If gQty.Exists(key) Then
+                gQty(key) = gQty(key) + mult
+                nPcs = nPcs + mult
+                AddSrc key, nm
+            Else
+                gOrder.Add key
+                gQty.Add key, mult
+                nPcs = nPcs + mult
+                gInfo.Add key, Array(typ, sz, lenMM, mat, nm, lenSrc, "", BodyName(bd))
+                gBase.Add key, UniqueBase(BaseName(typ, sz, lenMM, mat))
+                ' Gecici kopya sadece yeni profil icin; bir kez dondurulur, sonra sorgulanmaz
+                Set cb = Nothing
+                Iz "    Body2.Copy"
+                On Error Resume Next
+                Set cb = bd.Copy
+                On Error GoTo 0
+                If cb Is Nothing Then
+                    LogErr where, "govde kopyalanamadi (Body2.Copy)"
+                    SetStatus key, TR("HATA: g{o}vde kopyalanamad{i}")
+                    nFail = nFail + 1
+                Else
+                    al = False
+                    If OptOn("ALIGN") And IsArray(xa) Then al = ApplyXf(cb, xa, where)
+                    pend.Add Array(key, cb, where, al)
+                End If
+            End If
+        End If
+    Next
+    If nMem = 0 Then notWM.Add nm & " [" & cfg & "]"
+
+    ' Gecis 2: kaydet
+    For Each pe In pend
+        Iz "  KAYDET " & CStr(pe(2))
+        curAligned = CBool(pe(3))
+        ExportBody md, pe(1), CStr(pe(0)), CStr(pe(2))
+    Next
+End Sub
+
+Function CutName(ByVal cut As Object) As String
+    CutName = ""
+    On Error Resume Next
+    CutName = cut.Name
+End Function
+
+' Yapisal eleman mi, profil kutuphane dosyasi + konfigurasyon
+Sub ReadMember(ByVal bd As Object, isMem As Boolean, pp As String, cf As String)
+    Dim feats As Variant, k As Long, fdef As Object
+    isMem = False: pp = "": cf = ""
+    On Error Resume Next
+    feats = bd.GetFeatures
+    If Not IsArray(feats) Then
+        LogErr BodyName(bd), "GetFeatures bos dondu (kesim listesinden taninmaya calisilacak)"
+        Exit Sub
+    End If
+    For k = 0 To UBound(feats)
+        If InStr(1, feats(k).GetTypeName2, "WeldMember", vbTextCompare) > 0 Then
+            isMem = True
+            Set fdef = Nothing
+            Set fdef = feats(k).GetDefinition
+            If Not fdef Is Nothing Then
+                pp = fdef.WeldmentProfilePath
+                cf = fdef.ConfigurationName
+            End If
+            Exit For
+        End If
+    Next
+End Sub
+
+Function BodyName(ByVal bd As Object) As String
+    BodyName = ""
+    On Error Resume Next
+    BodyName = bd.Name
+End Function
+
+' Govde adi -> kesim listesi klasoru (CutListFolder)
+Function CutListMap(ByVal md As Object) As Object
+    Dim m As Object, f As Object, sb As Object, bf As Object, bs As Variant, i As Long
+    Set m = CreateObject("Scripting.Dictionary")
+    m.CompareMode = 1
+    Set CutListMap = m
+    On Error Resume Next
+    Set f = md.FirstFeature
+    Do While Not f Is Nothing
+        If f.GetTypeName2 = "SolidBodyFolder" Then
+            Set bf = Nothing
+            Set bf = f.GetSpecificFeature2
+            If Not bf Is Nothing Then bf.UpdateCutList
+            Set sb = f.GetFirstSubFeature
+            Do While Not sb Is Nothing
+                If sb.GetTypeName2 = "CutListFolder" Then
+                    Set bf = Nothing
+                    Set bf = sb.GetSpecificFeature2
+                    bs = Empty
+                    If Not bf Is Nothing Then bs = bf.GetBodies
+                    If IsArray(bs) Then
+                        For i = 0 To UBound(bs)
+                            If Not m.Exists(bs(i).Name) Then m.Add bs(i).Name, sb
+                        Next
+                    End If
+                End If
+                Set sb = sb.GetNextSubFeature
+            Loop
+            Exit Do
+        End If
+        Set f = f.GetNextFeature
+    Loop
+End Function
+
+' Kesim listesi ozelligi (cozulmus deger); adlar sirayla denenir
+Function CutProp(ByVal cut As Object, ByVal names As Variant) As String
+    Dim cpm As Object, i As Long, v As String, rv As String, wr As Boolean
+    CutProp = ""
+    If cut Is Nothing Then Exit Function
+    On Error Resume Next
+    Set cpm = cut.CustomPropertyManager
+    If cpm Is Nothing Then Exit Function
+    For i = 0 To UBound(names)
+        v = "": rv = ""
+        cpm.Get5 CStr(names(i)), False, v, rv, wr
+        If Trim(rv) <> "" Then CutProp = Trim(rv): Exit Function
+    Next
+End Function
+
+' Kesim listesindeki boy (mm). Deger belge birimindedir
+Function CutLen(ByVal md As Object, ByVal cut As Object) As Double
+    Dim s As String, u As Long
+    CutLen = 0
+    s = CutProp(cut, Array("LENGTH", "Length", "UZUNLUK", "Uzunluk", "BOY"))
+    If s = "" Then Exit Function
+    CutLen = FirstNum(s)
+    u = 0
+    On Error Resume Next
+    u = md.LengthUnit
+    On Error GoTo 0
+    Select Case u
+        Case 1: CutLen = CutLen * 10
+        Case 2: CutLen = CutLen * 1000
+        Case 3: CutLen = CutLen * 25.4
+        Case 4: CutLen = CutLen * 304.8
+    End Select
+End Function
+
+Function FirstNum(ByVal s As String) As Double
+    Dim re As Object, ms As Object
+    FirstNum = 0
+    Set re = CreateObject("VBScript.RegExp")
+    re.Pattern = "\d+([.,]\d+)?"
+    Set ms = re.Execute(s)
+    If ms.Count > 0 Then FirstNum = Val(Replace(ms(0).Value, ",", "."))
+End Function
+
+' Olcu metni: 20x20x2. Sira: konfigurasyon adi, kutuphane dosya adi, aciklama, kesim listesi klasor adi
+Function SizeText(ByVal cf As String, ByVal pp As String, ByVal desc As String, ByVal cut As Object) As String
+    Dim cands As Variant, i As Long, r As String, cn As String
+    cn = ""
+    On Error Resume Next
+    If Not cut Is Nothing Then cn = cut.Name
+    On Error GoTo 0
+    cands = Array(cf, fso.GetBaseName(pp), desc, cn)
+    For i = 0 To UBound(cands)
+        r = DimPattern(CStr(cands(i)))
+        If r <> "" Then SizeText = r: Exit Function
+    Next
+    ' Desen yoksa ilk dolu ad
+    For i = 0 To 1
+        If Trim(CStr(cands(i))) <> "" Then SizeText = SafeName(Replace(Trim(CStr(cands(i))), " ", "")): Exit Function
+    Next
+    SizeText = "profil"
+End Function
+
+' "TUBE 20 X 20 X 2" -> "20x20x2", "26,9 x 3,2" -> "26.9x3.2"
+Function DimPattern(ByVal s As String) As String
+    Dim re As Object, ms As Object, t As String
+    DimPattern = ""
+    If Trim(s) = "" Then Exit Function
+    Set re = CreateObject("VBScript.RegExp")
+    re.Pattern = "\d+([.,]\d+)?(\s*[xX*" & ChrW(215) & "]\s*\d+([.,]\d+)?)+"
+    Set ms = re.Execute(s)
+    If ms.Count = 0 Then Exit Function
+    t = ms(0).Value
+    t = Replace(t, " ", "")
+    t = Replace(t, "X", "x"): t = Replace(t, "*", "x"): t = Replace(t, ChrW(215), "x")
+    t = Replace(t, ",", ".")
+    DimPattern = t
+End Function
+
+' Profil tipi: kutuphane klasoru / dosya adindan
+Function TypeText(ByVal pp As String, ByVal cf As String) As String
+    Dim src As String, fold As String
+    TypeText = ""
+    If pp = "" Then Exit Function
+    fold = fso.GetFileName(fso.GetParentFolderName(pp))
+    src = LCase(fold)
+    If cf <> "" Then src = LCase(fso.GetBaseName(pp)) & " " & src
+    src = Replace(Replace(Replace(src, ChrW(351), "s"), ChrW(305), "i"), ChrW(246), "o")
+    If InStr(src, "square") > 0 Or InStr(src, "rect") > 0 Or InStr(src, "kare") > 0 Or InStr(src, "kutu") > 0 Or InStr(src, "dikdortgen") > 0 Then
+        TypeText = "Kutu"
+    ElseIf InStr(src, "pipe") > 0 Or InStr(src, "boru") > 0 Or InStr(src, "tube") > 0 Then
+        TypeText = "Boru"
+    ElseIf InStr(src, "angle") > 0 Or InStr(src, "kosebent") > 0 Or InStr(src, "l profil") > 0 Then
+        TypeText = "Kosebent"
+    ElseIf InStr(src, "channel") > 0 Or InStr(src, "upn") > 0 Or InStr(src, "u profil") > 0 Or InStr(src, "c profil") > 0 Then
+        TypeText = "U"
+    ElseIf InStr(src, "beam") > 0 Or InStr(src, "ipe") > 0 Or InStr(src, "npi") > 0 Or InStr(src, "hea") > 0 Or InStr(src, "heb") > 0 Then
+        TypeText = "I"
+    ElseIf InStr(src, "flat") > 0 Or InStr(src, "lama") > 0 Then
+        TypeText = "Lama"
+    ElseIf InStr(src, "round") > 0 Or InStr(src, "rod") > 0 Or InStr(src, "mil") > 0 Then
+        TypeText = "Mil"
+    Else
+        TypeText = SafeName(Replace(Trim(fold), " ", "-"))
+    End If
+End Function
+
+' Parca/govde adinda lama anahtar kelimesi var mi (ayar LAMAKEY; ; ile birden fazla, bos = kapali)
+Function HasKey(ByVal nm As String) As Boolean
+    Dim ks As Variant, i As Long, k As String
+    HasKey = False
+    ks = Split(OptTxt("LAMAKEY"), ";")
+    For i = 0 To UBound(ks)
+        k = LCase(Trim(ks(i)))
+        If k <> "" Then
+            If InStr(1, LCase(nm), k) > 0 Then HasKey = True: Exit Function
+        End If
+    Next
+End Function
+
+' Kesit metni: 10x5 (genislik x kalinlik)
+Function SecTxt(ByVal w As Double, ByVal t As Double) As String
+    If w <= 0 Or t <= 0 Then SecTxt = "lama": Exit Function
+    SecTxt = NumTxt(w) & "x" & NumTxt(t)
+End Function
+
+Function NumTxt(ByVal v As Double) As String
+    NumTxt = Replace(CStr(Round(v, 1)), ",", ".")
+End Function
+
+Function BodyMat(ByVal md As Object, ByVal bd As Object, ByVal cfg As String) As String
+    Dim db As String, m As String
+    m = ""
+    On Error Resume Next
+    m = bd.GetMaterialPropertyName(cfg, db)
+    If m = "" Then m = md.GetMaterialPropertyName2(cfg, db)
+    If m <> "" And db <> "" Then matDb(m) = db
+    BodyMat = m
+End Function
+
+Function BodyVol(ByVal bd As Object) As Double
+    Dim mp As Variant
+    BodyVol = 0
+    On Error Resume Next
+    mp = bd.GetMassProperties(1#)
+    If IsArray(mp) Then BodyVol = mp(3)
+End Function
+
+Function BoxMax(ByVal bd As Object) As Double
+    Dim b As Variant
+    BoxMax = 0
+    On Error Resume Next
+    b = bd.GetBodyBox
+    If IsArray(b) Then BoxMax = Max2(Max2(CDbl(b(3) - b(0)), CDbl(b(4) - b(1))), CDbl(b(5) - b(2))) * 1000
+End Function
+
+' ================= EKSEN, HIZALAMA =================
+' Lama ekseni: dogru kenarlar boyla agirlikli (en uzun kenar yonu = boy). Donus: birim vektor ya da Empty
+Function AxisOf(ByVal bd As Object) As Variant
+    Dim fs As Variant, es As Variant, i As Long, sf As Object, cp As Variant, a As Double, aTot As Double, aCyl As Double
+    Dim cd() As Variant, cw() As Double, n As Long, cv As Object, v1 As Object, v2 As Object, p1 As Variant, p2 As Variant
+    Dim d As Variant, L As Double, best As Long
+    AxisOf = Empty
+    ReDim cd(0): ReDim cw(0): n = 0
+    On Error Resume Next
+    fs = bd.GetFaces
+    If IsArray(fs) Then
+        For i = 0 To UBound(fs)
+            a = 0: a = fs(i).GetArea
+            aTot = aTot + a
+            Set sf = Nothing
+            Set sf = fs(i).GetSurface
+            If Not sf Is Nothing Then
+                If sf.IsCylinder Then
+                    cp = sf.CylinderParams
+                    If IsArray(cp) Then
+                        AddDir cd, cw, n, Array(CDbl(cp(3)), CDbl(cp(4)), CDbl(cp(5))), a
+                        aCyl = aCyl + a
+                    End If
+                End If
+            End If
+        Next
+    End If
+    ' Lama: yuvarlak yuzler delik/radyus olur, eksen gostermez; her zaman dogru kenarlar boyla agirlikli
+    If True Then
+        ReDim cd(0): ReDim cw(0): n = 0
+        es = bd.GetEdges
+        If IsArray(es) Then
+            For i = 0 To UBound(es)
+                Set cv = Nothing
+                Set cv = es(i).GetCurve
+                If Not cv Is Nothing Then
+                    If cv.IsLine Then
+                        Set v1 = Nothing: Set v2 = Nothing
+                        Set v1 = es(i).GetStartVertex
+                        Set v2 = es(i).GetEndVertex
+                        If Not v1 Is Nothing And Not v2 Is Nothing Then
+                            p1 = v1.GetPoint: p2 = v2.GetPoint
+                            d = Array(p2(0) - p1(0), p2(1) - p1(1), p2(2) - p1(2))
+                            L = Sqr(d(0) ^ 2 + d(1) ^ 2 + d(2) ^ 2)
+                            If L > 0.000001 Then AddDir cd, cw, n, d, L
+                        End If
+                    End If
+                End If
+            Next
+        End If
+    End If
+    On Error GoTo 0
+    If n = 0 Then Exit Function
+    best = 0
+    For i = 1 To n - 1
+        If cw(i) > cw(best) Then best = i
+    Next
+    AxisOf = cd(best)
+End Function
+
+' Yonu kumelere ekler (zit yon ayni kume)
+Sub AddDir(cd() As Variant, cw() As Double, n As Long, ByVal d As Variant, ByVal w As Double)
+    Dim u As Variant, i As Long, L As Double
+    L = Sqr(d(0) ^ 2 + d(1) ^ 2 + d(2) ^ 2)
+    If L < 0.000000001 Then Exit Sub
+    u = Array(d(0) / L, d(1) / L, d(2) / L)
+    For i = 0 To n - 1
+        If Abs(Dot3(cd(i), u)) > 0.9995 Then
+            cw(i) = cw(i) + w
+            Exit Sub
+        End If
+    Next
+    ReDim Preserve cd(n): ReDim Preserve cw(n)
+    cd(n) = u: cw(n) = w
+    n = n + 1
+End Sub
+
+' Yere yatacak yuz normali: eksene dik en buyuk duz yuz
+Function LayDir(ByVal bd As Object, ByVal ax As Variant) As Variant
+    Dim fs As Variant, i As Long, sf As Object, a As Double, best As Double, nv As Variant, r As Variant, w As Variant
+    r = Empty: best = 0
+    On Error Resume Next
+    fs = bd.GetFaces
+    If IsArray(fs) Then
+        For i = 0 To UBound(fs)
+            Set sf = Nothing
+            Set sf = fs(i).GetSurface
+            If Not sf Is Nothing Then
+                If sf.IsPlane Then
+                    nv = fs(i).Normal
+                    If IsArray(nv) Then
+                        If Abs(Dot3(nv, ax)) < 0.01 Then
+                            a = fs(i).GetArea
+                            If a > best Then best = a: r = nv
+                        End If
+                    End If
+                End If
+            End If
+        Next
+    End If
+    On Error GoTo 0
+    If IsEmpty(r) Then
+        ' Eksene en dik dunya ekseni
+        If Abs(ax(2)) < 0.9 Then w = Array(0#, 0#, 1#) Else w = Array(1#, 0#, 0#)
+        r = Array(w(0) - Dot3(w, ax) * ax(0), w(1) - Dot3(w, ax) * ax(1), w(2) - Dot3(w, ax) * ax(2))
+    Else
+        r = Array(r(0) - Dot3(r, ax) * ax(0), r(1) - Dot3(r, ax) * ax(1), r(2) - Dot3(r, ax) * ax(2))
+    End If
+    LayDir = Unit3(r)
+End Function
+
+' Asil govdeden boy (mm, yoksa -1) ve X eksenine yatirma donusumu (xa: 16 sayi, yoksa Empty).
+' Eksen: yuvarlak yuz eksenleri / dogru kenarlar; boy ve en kucuk koordinatlar kenar uclarindan.
+Function Measure(ByVal bd As Object, ByVal where As String, xa As Variant, secW As Double, secT As Double) As Double
+    Dim ax As Variant, nz As Variant, ny As Variant, t(15) As Double
+    Dim x0 As Double, x1 As Double, y0 As Double, y1 As Double, z0 As Double, z1 As Double
+    Measure = -1
+    xa = Empty
+    secW = 0: secT = 0
+    On Error GoTo Fail
+    Iz "    eksen"
+    ax = AxisOf(bd)
+    If IsEmpty(ax) Then
+        LogErr where, "profil ekseni bulunamadi (boy kesim listesinden)"
+        Exit Function
+    End If
+    Iz "    boy (kenar uclari)"
+    If Not VtxRange(bd, ax, x0, x1) Then
+        LogErr where, "kose noktasi yok, boy kesim listesinden; yatirilmadi"
+        Exit Function
+    End If
+    Measure = (x1 - x0) * 1000
+    Iz "    yatirma yonu"
+    nz = LayDir(bd, ax)
+    ny = Cross3(nz, ax)
+    If Not VtxRange(bd, ny, y0, y1) Then y0 = 0: y1 = 0
+    If Not VtxRange(bd, nz, z0, z1) Then z0 = 0: z1 = 0
+    ' Kesit: genislik (yerde yatan yuz boyunca) ve kalinlik (yere dik), mm
+    secW = Max2((y1 - y0) * 1000, (z1 - z0) * 1000)
+    secT = Min2((y1 - y0) * 1000, (z1 - z0) * 1000)
+    ' Satir vektoru kurali: p' = p * R + t; R sutunlari = yeni X, Y, Z eksenleri; t = en kucuk koseyi orijine
+    t(0) = ax(0): t(1) = ny(0): t(2) = nz(0)
+    t(3) = ax(1): t(4) = ny(1): t(5) = nz(1)
+    t(6) = ax(2): t(7) = ny(2): t(8) = nz(2)
+    t(9) = -x0: t(10) = -y0: t(11) = -z0
+    t(12) = 1#
+    xa = t
+    Exit Function
+Fail:
+    LogErr where, "olcum hatasi " & Err.Number & ": " & Err.Description
+    Measure = -1
+    xa = Empty
+End Function
+
+' Gecici govdeye tek donusum; sonrasinda gecici govde sorgulanmaz
+Function ApplyXf(ByVal cb As Object, ByVal xa As Variant, ByVal where As String) As Boolean
+    Dim mu As Object, xf As Object
+    ApplyXf = False
+    On Error Resume Next
+    Iz "    CreateTransform"
+    Set mu = swApp.GetMathUtility
+    Set xf = mu.CreateTransform(xa)
+    If xf Is Nothing Then LogErr where, "CreateTransform Nothing, yatirilmadi": Exit Function
+    Iz "    ApplyTransform"
+    Err.Clear
+    cb.ApplyTransform xf
+    If Err.Number <> 0 Then
+        LogErr where, "ApplyTransform Err " & Err.Number & ": " & Err.Description
+    Else
+        ApplyXf = True
+    End If
+End Function
+
+' Yeni parcadaki (gercek) govdenin X boyu ve orijin kontrolu
+Sub CheckNew(ByVal nd As Object, ByVal lenMM As Double, ByVal where As String)
+    Dim bs As Variant, b As Variant
+    On Error Resume Next
+    Iz "    kontrol (yeni parca)"
+    bs = nd.GetBodies2(swSolidBody, False)
+    If Not IsArray(bs) Then Exit Sub
+    b = bs(0).GetBodyBox
+    If Not IsArray(b) Then Exit Sub
+    If Abs((b(3) - b(0)) * 1000 - lenMM) > 1 Or Abs(b(0)) > 0.001 Then
+        LogErr where, "yatirma kontrolu tutmadi: X boyu " & Format((b(3) - b(0)) * 1000, "0.0") & " mm (beklenen " & Format(lenMM, "0.0") & "), X min " & Format(b(0) * 1000, "0.0") & " mm"
+    End If
+End Sub
+
+' Kenar uclarinin d yonundeki en kucuk/en buyuk izdusumu (m). Kose noktasi yoksa False
+Function VtxRange(ByVal bd As Object, ByVal d As Variant, mn As Double, mx As Double) As Boolean
+    Dim es As Variant, i As Long, k As Long, v As Object, p As Variant, sv As Double, n As Long
+    VtxRange = False
+    mn = 1E+30: mx = -1E+30: n = 0
+    On Error Resume Next
+    es = bd.GetEdges
+    If Not IsArray(es) Then Exit Function
+    For i = 0 To UBound(es)
+        For k = 0 To 1
+            Set v = Nothing
+            If k = 0 Then Set v = es(i).GetStartVertex Else Set v = es(i).GetEndVertex
+            If Not v Is Nothing Then
+                p = v.GetPoint
+                If IsArray(p) Then
+                    sv = p(0) * d(0) + p(1) * d(1) + p(2) * d(2)
+                    If sv < mn Then mn = sv
+                    If sv > mx Then mx = sv
+                    n = n + 1
+                End If
+            End If
+        Next
+    Next
+    VtxRange = (n > 0 And mx > mn)
+End Function
+
+Function Dot3(ByVal a As Variant, ByVal b As Variant) As Double
+    Dot3 = a(0) * b(0) + a(1) * b(1) + a(2) * b(2)
+End Function
+
+Function Cross3(ByVal a As Variant, ByVal b As Variant) As Variant
+    Cross3 = Array(a(1) * b(2) - a(2) * b(1), a(2) * b(0) - a(0) * b(2), a(0) * b(1) - a(1) * b(0))
+End Function
+
+Function Unit3(ByVal a As Variant) As Variant
+    Dim L As Double
+    L = Sqr(a(0) ^ 2 + a(1) ^ 2 + a(2) ^ 2)
+    If L < 0.000000001 Then Unit3 = Array(0#, 0#, 1#) Else Unit3 = Array(a(0) / L, a(1) / L, a(2) / L)
+End Function
+
+' ================= KAYDET =================
+' Gecici govdeden yeni parca: SLDPRT + STEP
+Sub ExportBody(ByVal md As Object, ByVal cb As Object, ByVal key As String, ByVal where As String)
+    Dim nd As Object, ft As Object, base As String, inf As Variant, fp As String, fs As String
+    Dim ok1 As Boolean, ok2 As Boolean, cpm As Object, ncfg As String, mdb As String
+
+    base = gBase(key)
+    inf = gInfo(key)
+    Set nd = Nothing
+    On Error Resume Next
+    Iz "    NewDocument"
+    Set nd = swApp.NewDocument(tplPath, 0, 0, 0)
+    If Err.Number <> 0 Then LogErr where, "NewDocument Err " & Err.Number & ": " & Err.Description: Err.Clear
+    On Error GoTo 0
+    If nd Is Nothing Then
+        LogErr where, "yeni parca acilamadi (sablon: " & tplPath & ")"
+        SetStatus key, TR("HATA: yeni par{c}a a{c}{i}lamad{i}")
+        nFail = nFail + 1
+        Exit Sub
+    End If
+
+    Set ft = Nothing
+    On Error Resume Next
+    Iz "    CreateFeatureFromBody3"
+    If safeMode Then
+        Set ft = nd.CreateFeatureFromBody3(cb, False, 0)
+    Else
+        Set ft = nd.CreateFeatureFromBody3(cb, False, swCreateFeatureBodyCheck)
+        If Err.Number <> 0 Then LogErr where, "CreateFeatureFromBody3 Err " & Err.Number & ": " & Err.Description: Err.Clear
+        If ft Is Nothing Then
+            Iz "    CreateFeatureFromBody3 (kontrolsuz)"
+            Set ft = nd.CreateFeatureFromBody3(cb, False, 0)
+        End If
+    End If
+    Err.Clear
+    On Error GoTo 0
+    If ft Is Nothing Then
+        LogErr where, "CreateFeatureFromBody3 Nothing dondu"
+        SetStatus key, TR("HATA: g{o}vde par{c}aya aktar{i}lamad{i}")
+        nFail = nFail + 1
+        CloseNew nd
+        ReAct md
+        Exit Sub
+    End If
+
+    If curAligned Then CheckNew nd, CDbl(inf(2)), where
+
+    ' Malzeme ve ozellikler
+    Iz "    malzeme, ozellikler"
+    On Error Resume Next
+    ncfg = nd.ConfigurationManager.ActiveConfiguration.Name
+    If inf(3) <> "" Then
+        If matDb.Exists(inf(3)) Then mdb = matDb(inf(3)) Else mdb = "SOLIDWORKS Materials"
+        nd.SetMaterialPropertyName2 ncfg, mdb, inf(3)
+    End If
+    Set cpm = nd.Extension.CustomPropertyManager("")
+    If Not cpm Is Nothing Then
+        cpm.Add3 "PROFIL", swCustomInfoText, inf(1), swCustomPropertyReplaceValue
+        cpm.Add3 "TIP", swCustomInfoText, inf(0), swCustomPropertyReplaceValue
+        cpm.Add3 "BOY", swCustomInfoText, LenTxt(inf(2)), swCustomPropertyReplaceValue
+        cpm.Add3 "DESCRIPTION", swCustomInfoText, Trim(inf(0) & " " & inf(1) & " L=" & LenTxt(inf(2))), swCustomPropertyReplaceValue
+        If inf(3) <> "" Then cpm.Add3 "MALZEME", swCustomInfoText, inf(3), swCustomPropertyReplaceValue
+        cpm.Add3 "KAYNAK", swCustomInfoText, inf(4), swCustomPropertyReplaceValue
+    End If
+    Iz "    EditRebuild3"
+    nd.EditRebuild3
+    Err.Clear
+    On Error GoTo 0
+
+    ok1 = True: ok2 = True
+    If OptOn("SAVEPRT") Then
+        fp = fso.BuildPath(prtDir, base & ".SLDPRT")
+        ok1 = SaveFile(nd, fp, where)
+    End If
+    If OptOn("SAVESTEP") Then
+        fs = fso.BuildPath(stpDir, base & ".STEP")
+        ok2 = SaveFile(nd, fs, where)
+    End If
+    Iz "    kapat"
+    CloseNew nd
+    ReAct md
+
+    If ok1 And ok2 Then
+        nOk = nOk + 1
+        SetStatus key, "OK"
+    Else
+        nFail = nFail + 1
+        SetStatus key, TR("HATA: dosya yaz{i}lamad{i}")
+    End If
+End Sub
+
+Function SaveFile(ByVal nd As Object, ByVal p As String, ByVal where As String) As Boolean
+    Dim ok As Boolean, errs As Long, warns As Long
+    SaveFile = False
+    On Error Resume Next
+    If fso.FileExists(p) Then fso.DeleteFile p, True
+    Err.Clear
+    Iz "    SaveAs " & fso.GetFileName(p)
+    ok = nd.Extension.SaveAs(p, swSaveAsCurrentVersion, swSaveAsOptions_Silent, Nothing, errs, warns)
+    If Err.Number <> 0 Then LogErr where, "SaveAs Err " & Err.Number & ": " & Err.Description: Err.Clear
+    On Error GoTo 0
+    If ok And fso.FileExists(p) Then
+        SaveFile = True
+    Else
+        LogErr where, "kaydedilemedi (hata " & errs & ", uyari " & warns & "): " & p
+    End If
+End Function
+
+Sub CloseNew(ByVal nd As Object)
+    On Error Resume Next
+    If nd.GetPathName <> "" Then swApp.CloseDoc nd.GetPathName Else swApp.CloseDoc nd.GetTitle
+End Sub
+
+Sub ReAct(ByVal md As Object)
+    Dim ea As Long
+    On Error Resume Next
+    swApp.ActivateDoc3 md.GetTitle, False, 1, ea
+End Sub
+
+Sub SetStatus(ByVal key As String, ByVal st As String)
+    Dim inf As Variant
+    inf = gInfo(key)
+    inf(6) = st
+    gInfo(key) = inf
+End Sub
+
+Sub AddSrc(ByVal key As String, ByVal nm As String)
+    Dim inf As Variant
+    inf = gInfo(key)
+    If InStr(1, ", " & inf(4) & ",", ", " & nm & ",", vbTextCompare) = 0 Then
+        inf(4) = inf(4) & ", " & nm
+        gInfo(key) = inf
+    End If
+End Sub
+
+' ================= ADLAR =================
+Function BaseName(ByVal typ As String, ByVal sz As String, ByVal lenMM As Double, ByVal mat As String) As String
+    Dim s As String
+    s = ""
+    If OptOn("NAMETYPE") And typ <> "" Then s = typ & "_"
+    s = s & sz
+    If OptOn("NAMEMAT") And Trim(mat) <> "" Then s = s & "_" & Replace(Trim(mat), " ", "-")
+    s = s & "_L" & LenTxt(lenMM)
+    BaseName = SafeName(s)
+End Function
+
+Function UniqueBase(ByVal b As String) As String
+    Dim n As Long, c As String
+    c = b: n = 1
+    Do While usedNames.Exists(c)
+        n = n + 1
+        c = b & "_" & n
+    Loop
+    usedNames.Add c, 1
+    UniqueBase = c
+End Function
+
+Function LenTxt(ByVal mm As Double) As String
+    Dim d As Long, s As String
+    d = CLng(OptNum("LENDEC"))
+    If d < 0 Then d = 0
+    If d > 3 Then d = 3
+    s = Replace(CStr(Round(mm, d)), ",", ".")
+    LenTxt = s
+End Function
+
+' Siralar (tip, olcu, boy), numara ve adet ekleyip dosyalari yeniden adlandirir
+Sub FinalNames()
+    Dim keys() As String, n As Long, i As Long, j As Long, tmp As String, fn As String
+    Dim inf As Variant, w As Long
+    n = gOrder.Count
+    ReDim keys(n - 1)
+    For i = 1 To n
+        keys(i - 1) = gOrder(i)
+    Next
+    For i = 0 To n - 2
+        For j = i + 1 To n - 1
+            If SortKey(keys(j)) < SortKey(keys(i)) Then tmp = keys(i): keys(i) = keys(j): keys(j) = tmp
+        Next
+    Next
+    Set gOrder = New Collection
+    w = Len(CStr(n)): If w < 2 Then w = 2
+    For i = 0 To n - 1
+        gOrder.Add keys(i)
+        fn = gBase(keys(i))
+        If OptOn("NAMENO") Then fn = "L" & Right(String(w, "0") & CStr(i + 1), w) & "_" & fn
+        If OptOn("NAMEQTY") Then fn = fn & "_" & gQty(keys(i)) & "adet"
+        gFinal(keys(i)) = fn
+        inf = gInfo(keys(i))
+        If inf(6) = "OK" And fn <> gBase(keys(i)) Then
+            If OptOn("SAVEPRT") Then RenameF prtDir, gBase(keys(i)), fn, "SLDPRT"
+            If OptOn("SAVESTEP") Then RenameF stpDir, gBase(keys(i)), fn, "STEP"
+        End If
+    Next
+End Sub
+
+Function SortKey(ByVal k As String) As String
+    Dim inf As Variant
+    inf = gInfo(k)
+    SortKey = LCase(inf(0)) & "|" & LCase(inf(1)) & "|" & Right(String(10, "0") & Format(inf(2), "0.000"), 12)
+End Function
+
+Sub RenameF(ByVal dr As String, ByVal a As String, ByVal b As String, ByVal ext As String)
+    Dim pa As String, pb As String
+    pa = fso.BuildPath(dr, a & "." & ext)
+    pb = fso.BuildPath(dr, b & "." & ext)
+    On Error Resume Next
+    If Not fso.FileExists(pa) Then Exit Sub
+    If fso.FileExists(pb) Then fso.DeleteFile pb, True
+    Err.Clear
+    fso.MoveFile pa, pb
+    If Err.Number <> 0 Then LogErr a & "." & ext, "yeniden adlandirilamadi: " & Err.Description: Err.Clear
+End Sub
+
+' ================= YARDIMCI =================
+Function SafeName(ByVal s As String) As String
+    Dim i As Long, c As String, r As String
+    For i = 1 To Len(s)
+        c = Mid(s, i, 1)
+        If InStr("\/:*?""<>|", c) > 0 Then r = r & "_" Else r = r & c
+    Next
+    SafeName = Trim(r)
+End Function
+
+Function MakeDir(ByVal p As String) As Boolean
+    MakeDir = False
+    On Error Resume Next
+    If fso.FolderExists(p) Then MakeDir = True: Exit Function
+    If Not fso.FolderExists(fso.GetParentFolderName(p)) Then
+        If Not MakeDir(fso.GetParentFolderName(p)) Then Exit Function
+    End If
+    fso.CreateFolder p
+    MakeDir = fso.FolderExists(p)
+End Function
+
+Function FileOf(ByVal k As String) As String
+    If gFinal.Exists(k) Then FileOf = gFinal(k) Else FileOf = gBase(k)
+End Function
+
+' Profil listesi: UTF-8 (BOM'lu), noktali virgul ayracli
+Function WriteCsv() As String
+    Dim s As String, i As Long, k As String, inf As Variant, p As String, st As Object
+    WriteCsv = ""
+    s = TR("No;Dosya;Tip;{O}l{c}{u};Boy (mm);Adet;Malzeme;Kaynak par{c}a;Boy kayna{g}{i};Durum") & vbCrLf
+    For i = 1 To gOrder.Count
+        k = gOrder(i)
+        inf = gInfo(k)
+        s = s & i & ";" & Csv(FileOf(k)) & ";" & Csv(inf(0)) & ";" & Csv(inf(1)) & ";" & Replace(LenTxt(inf(2)), ".", ",") & ";" & _
+            gQty(k) & ";" & Csv(inf(3)) & ";" & Csv(inf(4)) & ";" & Csv(inf(5)) & ";" & Csv(inf(6)) & vbCrLf
+    Next
+    p = fso.BuildPath(outRoot, "Lama_listesi.csv")
+    On Error Resume Next
+    Set st = CreateObject("ADODB.Stream")
+    st.Type = 2
+    st.Charset = "utf-8"
+    st.Open
+    st.WriteText s
+    st.SaveToFile p, 2
+    st.Close
+    If Err.Number = 0 Then WriteCsv = p
+    On Error GoTo 0
+End Function
+
+Function Csv(ByVal v As String) As String
+    If InStr(v, ";") > 0 Or InStr(v, """") > 0 Then Csv = """" & Replace(v, """", """""") & """" Else Csv = v
+End Function
+
+Function WriteOut() As String
+    Dim txt As String, i As Long, k As String, inf As Variant
+    WriteOut = ""
+    If Not OptOn("REPORT") And errLog = "" Then Exit Function
+    txt = MACRO_TITLE & " - " & Format(Now, "yyyy-mm-dd hh:nn") & " - SolidWorks " & swApp.RevisionNumber & vbCrLf
+    If opt("SCOPE") = "folder" Or actKind = 0 Then txt = txt & TR("Kapsam: klas{o}r ") & OptTxt("FOLDER") & vbCrLf Else txt = txt & TR("Kapsam: ") & actName & vbCrLf
+    txt = txt & TR("{C}{i}kt{i}: ") & outRoot & vbCrLf & vbCrLf
+    txt = txt & TR("LAMALAR") & vbCrLf
+    If Not gOrder Is Nothing Then
+        For i = 1 To gOrder.Count
+            k = gOrder(i)
+            inf = gInfo(k)
+            txt = txt & "  " & inf(6) & "  " & FileOf(k) & "  (" & gQty(k) & " adet, " & inf(1) & ", L=" & LenTxt(inf(2)) & " mm"
+            If inf(3) <> "" Then txt = txt & ", " & inf(3)
+            txt = txt & TR(", boy: ") & inf(5) & ", " & inf(4) & " / " & inf(7) & ")" & vbCrLf
+        Next
+    End If
+    If Not others Is Nothing Then
+        If others.Count > 0 Then
+            txt = txt & vbCrLf & TR("LAMA OLMAYAN G{O}VDELER (atland{i})") & vbCrLf
+            For i = 1 To others.Count
+                txt = txt & "  " & others(i) & vbCrLf
+            Next
+        End If
+    End If
+    If Not notWM Is Nothing Then
+        If notWM.Count > 0 Then
+            txt = txt & vbCrLf & TR("LAMA OLMAYAN PAR{C}ALAR (atland{i})") & vbCrLf
+            For i = 1 To notWM.Count
+                txt = txt & "  " & notWM(i) & vbCrLf
+            Next
+        End If
+    End If
+    If errLog <> "" Then txt = txt & vbCrLf & TR("HATA G{U}NL{U}{G}{U}") & vbCrLf & errLog
+    WriteOut = WriteReport(outRoot, "LamaAyir_rapor.txt", txt)
+End Function
+
+
+Sub AppInit(ByVal macroName As String)
+    appAuto = False
+    Set appJob = CreateObject("Scripting.Dictionary")
+    appJob.CompareMode = 1
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object, ln As String, k As Long
+    Set f = CreateObject("Scripting.FileSystemObject")
+    p = f.BuildPath(Environ("TEMP"), "MontajEditor_is.txt")
+    If Not f.FileExists(p) Then Exit Sub
+    Set ts = f.OpenTextFile(p, 1, False, -1)
+    If ts Is Nothing Then Exit Sub
+    Do While Not ts.AtEndOfStream
+        ln = ts.ReadLine
+        k = InStr(ln, "=")
+        If k > 1 Then appJob(Trim(Left(ln, k - 1))) = Mid(ln, k + 1)
+    Loop
+    ts.Close
+    If StrComp(AppVal("MACRO", ""), macroName, vbTextCompare) <> 0 Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    f.DeleteFile p, True
+    If Format(Now, "yyyymmddhhnnss") > AppVal("EXPIRES", "0") Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    appAuto = True
+    AppWrite "status=started", False
+End Sub
+
+' Is dosyasindaki deger (yoksa varsayilan)
+Function AppVal(ByVal k As String, ByVal def As String) As String
+    AppVal = def
+    If appJob Is Nothing Then Exit Function
+    If appJob.Exists(k) Then AppVal = appJob(k)
+End Function
+
+' Sonuc dosyasina satir ekler (UTF-16)
+Sub AppWrite(ByVal s As String, ByVal append As Boolean)
+    If Not appAuto Then Exit Sub
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object
+    p = AppVal("RESULT", "")
+    If p = "" Then Exit Sub
+    Set f = CreateObject("Scripting.FileSystemObject")
+    If append And f.FileExists(p) Then
+        Set ts = f.OpenTextFile(p, 8, True, -1)
+    Else
+        Set ts = f.CreateTextFile(p, True, True)
+    End If
+    If ts Is Nothing Then Exit Sub
+    ts.WriteLine s
+    ts.Close
+End Sub
+
+' MsgBox yerine. Otomatik modda mesaj sonuca yazilir ve autoAns doner.
+Function AppMsg(ByVal prompt As String, Optional ByVal buttons As Long = 0, Optional ByVal title As String = "", Optional ByVal autoAns As Long = 1) As Long
+    If appAuto Then
+        AppWrite "msg=" & Replace(Replace(prompt, vbCrLf, "\n"), vbLf, "\n"), True
+        AppMsg = autoAns
+    Else
+        AppMsg = MsgBox(prompt, buttons, title)
+    End If
+End Function
+
+' InputBox yerine. Otomatik modda is dosyasindaki key degeri doner.
+Function AppText(ByVal prompt As String, ByVal title As String, ByVal def As String, ByVal key As String) As String
+    If appAuto Then
+        AppText = AppVal(key, def)
+    Else
+        AppText = InputBox(prompt, title, def)
+    End If
+End Function
+
+' Is dosyasindaki OPT.<ANAHTAR>=deger satirlarini ayar sozlugune yazar
+Sub AppOverlay(o As Object)
+    If Not appAuto Then Exit Sub
+    Dim k As Variant
+    For Each k In appJob.Keys
+        If UCase(Left(CStr(k), 4)) = "OPT." Then o(UCase(Mid(CStr(k), 5))) = appJob(k)
+    Next
+End Sub
+
+' Makro sonu: durum ve rapor dosyasi
+Sub AppDone(ByVal status As String, Optional ByVal report As String = "")
+    If report <> "" Then AppWrite "report=" & report, True
+    AppWrite "status=" & status, True
+End Sub
+
+' Evet/Hayir sorusunun otomatik cevabi: is dosyasinda key = yesValue ise Evet, degilse Hayir
+Function AppYN(ByVal key As String, ByVal yesValue As String, ByVal def As String) As Long
+    If StrComp(AppVal(key, def), yesValue, vbTextCompare) = 0 Then AppYN = vbYes Else AppYN = vbNo
+End Function

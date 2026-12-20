@@ -1,0 +1,612 @@
+' OtomatikTeknikResim.swb
+' Parca / montaj icin KENDI sablonunla teknik resim olusturur ve kaydeder:
+'   - On gorunus + izdusumler (sablondaki izdusum yontemine gore: 1. aci veya 3. aci)
+'     Gorunus sayisini parcaya gore secer:
+'       ince plaka / sac (bir boyut cok kucuk)  -> 2 gorunus (yuz + kalinlik)
+'       donel parca (mil, burc, flans)          -> 2 gorunus (profil + daire)
+'       diger parcalar ve montajlar             -> 3 gorunus
+'   - Izometrik gorunus
+'   - Olcek: ISO 5455 standart olceklerinden (50:1 ... 1:1000) sayfaya sigan EN BUYUGU
+'   - Kayit: modelin yanina <model adi>.SLDDRW  (PDF icin ayri makro: TopluPDF.swb)
+'   - Resmi CIKARILMAYAN (hazir alim) parcalar, atlanir ve listede gosterilir:
+'       STEP/IGES vb. ice aktarilmis govde (sheet metal / kaynak ile islenmemisse),
+'       Toolbox parcasi, TeminSekli = "Hazir Alim" olan parca
+' Calistirma: Tools > Macro > Run > dosya turu *.swb > bu dosyayi sec.
+'   Klasor yolunu sorar; o klasor ve TUM alt klasorlerdeki parcalarin resmini cikarir.
+'   Rapor ekranda ozet olarak gorunur, tam liste klasore TeknikResim_rapor.txt olarak yazilir.
+' PDM kasasinda klasore yazma izni olmali, yoksa resim kaydedilemez.
+
+Option Explicit
+
+' ---------------- AYARLAR ----------------
+' Sablon (.drwdot) yolu. Bos birakirsan her calistirmada sorar
+' (son kullanilan yol hatirlanir, ilk seferde Secenekler > Varsayilan Sablonlar degeri gelir).
+Const TEMPLATE_PATH As String = ""
+Const INCLUDE_ASM As Boolean = True        ' klasor modunda .SLDASM de islensin
+Const AUTO_VIEW_COUNT As Boolean = True    ' False: her parcaya 3 gorunus
+Const THIN_RATIO As Double = 0.15          ' en kucuk boyut / ortanca boyut bunun altindaysa "ince plaka"
+Const OVERWRITE_DRW As Boolean = False     ' True: var olan .SLDDRW uzerine yazar
+Const SKIP_PURCHASED As Boolean = True     ' False: STEP / hazir alim parcalarin da resmini cikar
+
+' Sayfa kenar bosluklari (mm) - sablonundaki cerceveye gore ayarla
+Const MARGIN_LEFT_MM As Double = 20
+Const MARGIN_RIGHT_MM As Double = 10
+Const MARGIN_TOP_MM As Double = 10
+Const MARGIN_BOTTOM_MM As Double = 10
+' Baslik blogu yuksekligi (mm): gorunusler bu bandin ustune yerlesir
+Const TITLE_BLOCK_H_MM As Double = 60
+' Gorunusler arasi bosluk (olculer icin yer) ve dis kenar payi (mm)
+Const VIEW_GAP_MM As Double = 30
+Const EDGE_PAD_MM As Double = 10
+' -----------------------------------------
+
+Const swDocPART As Long = 1
+Const swDocASSEMBLY As Long = 2
+Const swOpenDocOptions_Silent As Long = 1
+Const swSaveAsCurrentVersion As Long = 0
+Const swSaveAsOptions_Silent As Long = 1
+Const swDefaultTemplateDrawing As Long = 10
+
+Dim swApp As Object
+Dim fso As Object
+Dim templatePath As String
+Dim okCount As Long
+Dim logText As String
+Dim skipCount As Long
+Dim existCount As Long
+Dim errCount As Long
+
+' ================= UYGULAMADAN CALISTIRMA (Montaj Editoru) =================
+' Uygulama makroyu calistirmadan once %TEMP%\MontajEditor_is.txt is dosyasini yazar
+' (UTF-16, satir basina ANAHTAR=deger). MACRO bu makronun adi ve EXPIRES gecmemisse
+' makro OTOMATIK modda calisir: pencere ve soru kutusu acmaz, degerleri is dosyasindan alir,
+' mesajlari RESULT dosyasina yazar. Is dosyasi okununca silinir. Elle calistirmada hicbir sey degismez.
+Dim appAuto As Boolean
+Dim appJob As Object
+
+Sub main()
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    AppInit "OtomatikTeknikResim"
+
+    If Not ResolveTemplate() Then Exit Sub
+
+    okCount = 0
+    skipCount = 0
+    existCount = 0
+    errCount = 0
+    logText = ""
+
+    ' Varsayilan: son kullanilan klasor, yoksa acik modelin klasoru
+    Dim lastFolder As String
+    lastFolder = GetSetting("SWMacros", "OtomatikTeknikResim", "Folder", "")
+    Dim active As Object
+    Set active = swApp.ActiveDoc
+    If Not active Is Nothing Then
+        If active.GetPathName <> "" Then lastFolder = fso.GetParentFolderName(active.GetPathName)
+    End If
+
+    Dim folder As String
+    folder = AppText("Hangi klasor? (tum alt klasorler dahil)" & vbCrLf & vbCrLf & _
+                      "STEP'ten gelen ve Toolbox parcalarin resmi cikarilmaz.", _
+                      "Otomatik Teknik Resim", lastFolder, "FOLDER")
+    folder = Trim(Replace(folder, Chr(34), ""))
+    If folder = "" Then Exit Sub
+    If Not fso.FolderExists(folder) Then
+        AppMsg "Klasor bulunamadi: " & folder
+        Exit Sub
+    End If
+    SaveSetting "SWMacros", "OtomatikTeknikResim", "Folder", folder
+
+    ProcessFolder fso.GetFolder(folder)
+
+    ' Tam rapor dosyaya
+    Dim logPath As String
+    logPath = fso.BuildPath(folder, "TeknikResim_rapor.txt")
+    On Error Resume Next
+    Dim ts As Object
+    Set ts = fso.CreateTextFile(logPath, True)
+    If Not ts Is Nothing Then
+        ts.Write logText
+        ts.Close
+    Else
+        logPath = "(yazilamadi)"
+    End If
+    On Error GoTo 0
+
+    Dim summary As String
+    summary = okCount & " resim olusturuldu" & vbCrLf & _
+              skipCount & " parca atlandi (STEP / Toolbox / hazir alim)" & vbCrLf & _
+              existCount & " parcanin resmi zaten vardi" & vbCrLf & _
+              errCount & " hata" & vbCrLf & vbCrLf & _
+              "Tam liste: " & logPath
+    If Len(logText) < 700 Then summary = summary & vbCrLf & vbCrLf & logText
+    AppMsg summary, , "Otomatik Teknik Resim"
+    AppDone "ok", logPath
+End Sub
+
+Function ResolveTemplate() As Boolean
+    ResolveTemplate = False
+    templatePath = TEMPLATE_PATH
+    If templatePath = "" Then templatePath = AppVal("TEMPLATE", "")
+    If templatePath = "" Then
+        Dim lastUsed As String
+        lastUsed = GetSetting("SWMacros", "OtomatikTeknikResim", "Template", "")
+        If lastUsed = "" Then lastUsed = swApp.GetUserPreferenceStringValue(swDefaultTemplateDrawing)
+        templatePath = AppText("Teknik resim sablonu (.drwdot) yolu:", "Otomatik Teknik Resim", lastUsed, "TEMPLATE")
+        If templatePath = "" Then Exit Function
+    End If
+    If Not fso.FileExists(templatePath) Then
+        AppMsg "Sablon bulunamadi: " & templatePath
+        Exit Function
+    End If
+    If TEMPLATE_PATH = "" Then SaveSetting "SWMacros", "OtomatikTeknikResim", "Template", templatePath
+    ResolveTemplate = True
+End Function
+
+Sub ProcessFolder(fld As Object)
+    Dim f As Object, ext As String
+    For Each f In fld.Files
+        ext = LCase(fso.GetExtensionName(f.Name))
+        If Left(f.Name, 2) <> "~$" Then
+            If ext = "sldprt" Or (ext = "sldasm" And INCLUDE_ASM) Then
+                If SKIP_PURCHASED And InStr(1, f.Path, "\toolbox\", vbTextCompare) > 0 Then
+                    LogResult f.Path, "atlandi (Toolbox klasoru)"
+                Else
+                    LogResult f.Path, MakeDrawing(f.Path, False)
+                End If
+            End If
+        End If
+    Next
+    Dim sf As Object
+    For Each sf In fld.SubFolders
+        ProcessFolder sf
+    Next
+End Sub
+
+Sub LogResult(path As String, result As String)
+    If Left(result, 3) = "OK " Then
+        okCount = okCount + 1
+    ElseIf InStr(result, "resim zaten var") > 0 Then
+        existCount = existCount + 1
+    ElseIf Left(result, 7) = "atlandi" Then
+        skipCount = skipCount + 1
+    Else
+        errCount = errCount + 1
+    End If
+    logText = logText & fso.GetFileName(path) & ": " & result & vbCrLf
+End Sub
+
+' Bir model icin resmi olusturur, kaydeder. "OK 1:5" veya hata metni dondurur.
+Function MakeDrawing(modelPath As String, keepOpen As Boolean) As String
+    Dim res As String
+    Dim docType As Long
+    If LCase(fso.GetExtensionName(modelPath)) = "sldasm" Then docType = swDocASSEMBLY Else docType = swDocPART
+
+    Dim drwPath As String
+    drwPath = fso.BuildPath(fso.GetParentFolderName(modelPath), fso.GetBaseName(modelPath) & ".SLDDRW")
+    If fso.FileExists(drwPath) And Not OVERWRITE_DRW Then
+        MakeDrawing = "atlandi (resim zaten var)"
+        Exit Function
+    End If
+
+    Dim wasOpen As Boolean
+    wasOpen = Not (swApp.GetOpenDocumentByName(modelPath) Is Nothing)
+
+    Dim errs As Long, warns As Long
+    Dim model As Object, drw As Object
+    On Error GoTo Failed
+    Set model = swApp.OpenDoc6(modelPath, docType, swOpenDocOptions_Silent, "", errs, warns)
+    If model Is Nothing Then
+        MakeDrawing = "acilamadi"
+        Exit Function
+    End If
+
+    ' --- STEP'ten gelen / hazir alim parcalar: resim cikarilmaz ---
+    If SKIP_PURCHASED And docType = swDocPART Then
+        Dim why As String
+        why = PurchasedReason(model)
+        If why <> "" Then
+            res = "atlandi (" & why & ")"
+            GoTo Cleanup
+        End If
+    End If
+
+    ' --- Model boyutlari (m). On gorunus: X genislik, Y yukseklik; derinlik Z ---
+    Dim box As Variant
+    If docType = swDocPART Then
+        box = model.GetPartBox(True)
+    Else
+        box = model.GetBox(0)
+    End If
+    If Not IsArray(box) Then
+        res = "boyut alinamadi (bos model?)"
+        GoTo Cleanup
+    End If
+    Dim dx As Double, dy As Double, dz As Double
+    dx = Max2(Abs(box(3) - box(0)), 0.001)
+    dy = Max2(Abs(box(4) - box(1)), 0.001)
+    dz = Max2(Abs(box(5) - box(2)), 0.001)
+
+    ' --- Kac gorunus? (on gorunus her zaman var) ---
+    Dim needSide As Boolean, needTop As Boolean, viewNote As String
+    DecideViews model, docType, dx, dy, dz, needSide, needTop, viewNote
+
+    ' --- Yeni resim, kendi sablonundan ---
+    Set drw = swApp.NewDocument(templatePath, 0, 0, 0)
+    If drw Is Nothing Then
+        res = "sablondan resim acilamadi"
+        GoTo Cleanup
+    End If
+    Dim sheet As Object, p As Variant
+    Set sheet = drw.GetCurrentSheet
+    p = sheet.GetProperties2
+    Dim sheetW As Double, sheetH As Double, firstAngle As Boolean
+    firstAngle = (p(4) <> 0)
+    sheetW = p(5)
+    sheetH = p(6)
+
+    ' --- Yerlesim alani ve olcek ---
+    ' Duzen: sol sutun = on + ust gorunus, sag sutun = yan + izometrik
+    ' (olmayan gorunusun yeri hesaba katilmaz)
+    Dim gap As Double, pad As Double
+    gap = VIEW_GAP_MM / 1000
+    pad = EDGE_PAD_MM / 1000
+    Dim isoW As Double, isoH As Double, col2 As Double, row2 As Double
+    isoW = 0.7071 * (dx + dz)
+    isoH = 0.8165 * dy + 0.4082 * (dx + dz)
+    col2 = isoW
+    row2 = isoH
+    If needSide Then col2 = Max2(dz, isoW)
+    If needTop Then row2 = Max2(dz, isoH)
+
+    Dim ux0 As Double, uy0 As Double, uW As Double, uH As Double
+    ux0 = MARGIN_LEFT_MM / 1000
+    uy0 = (MARGIN_BOTTOM_MM + TITLE_BLOCK_H_MM) / 1000
+    uW = sheetW - (MARGIN_LEFT_MM + MARGIN_RIGHT_MM) / 1000
+    uH = sheetH - (MARGIN_TOP_MM + MARGIN_BOTTOM_MM + TITLE_BLOCK_H_MM) / 1000
+
+    Dim sMax As Double, num As Double, den As Double, s As Double
+    sMax = Min2((uW - gap - 2 * pad) / (dx + col2), (uH - gap - 2 * pad) / (dy + row2))
+    PickScale sMax, num, den
+    s = num / den
+    SetSheetScale sheet, p, num, den
+
+    ' Duzeni kullanilabilir alanin ortasina al
+    Dim tw As Double, th As Double, lx As Double, topY As Double
+    tw = s * (dx + col2) + gap
+    th = s * (dy + row2) + gap
+    lx = ux0 + (uW - tw) / 2
+    topY = uy0 + uH - (uH - th) / 2
+
+    Dim fX As Double, fY As Double, sX As Double, tY As Double, iX As Double, iY As Double
+    fX = lx + s * dx / 2
+    sX = fX + s * dx / 2 + gap + s * dz / 2
+    iX = lx + s * dx + gap + s * col2 / 2
+    If firstAngle Then
+        ' 1. aci (ISO/TS): ust gorunus onun ALTINDA, sol gorunus onun SAGINDA
+        fY = topY - s * dy / 2
+        tY = fY - s * dy / 2 - gap - s * dz / 2
+        iY = topY - s * dy - gap - s * row2 / 2
+    Else
+        ' 3. aci (ANSI): ust gorunus onun USTUNDE, sag gorunus onun SAGINDA
+        fY = topY - s * row2 - gap - s * dy / 2
+        tY = fY + s * dy / 2 + gap + s * dz / 2
+        iY = topY - s * row2 / 2
+    End If
+
+    ' --- Gorunusler ---
+    Dim vn As Variant
+    vn = model.GetModelViewNames
+    Dim vFront As Object, vSide As Object, vTop As Object, vIso As Object
+    Set vFront = CreateModelView(drw, modelPath, "*Front", vn, 0, fX, fY)
+    If vFront Is Nothing Then
+        res = "on gorunus olusturulamadi"
+        GoTo Cleanup
+    End If
+    If needSide Then Set vSide = CreateProjected(drw, vFront, sX, fY)
+    If needTop Then Set vTop = CreateProjected(drw, vFront, fX, tY)
+    Set vIso = CreateModelView(drw, modelPath, "*Isometric", vn, 6, iX, iY)
+
+    ' Otomatik olcekleme secenegi sayfa olcegini degistirmis olabilir: tekrar uygula
+    SetSheetScale sheet, sheet.GetProperties2, num, den
+    UseSheetScaleAt vFront, fX, fY
+    UseSheetScaleAt vSide, sX, fY
+    UseSheetScaleAt vTop, fX, tY
+    UseSheetScaleAt vIso, iX, iY
+    drw.ForceRebuild3 False
+    drw.ViewZoomtofit2
+
+    ' --- Kaydet ---
+    If Not drw.Extension.SaveAs(drwPath, swSaveAsCurrentVersion, swSaveAsOptions_Silent, Nothing, errs, warns) Then
+        res = "resim kaydedilemedi (hata " & errs & ")"
+        GoTo Cleanup
+    End If
+    res = "OK " & ScaleText(num, den) & ", " & viewNote
+    If (needSide And vSide Is Nothing) Or (needTop And vTop Is Nothing) Or vIso Is Nothing Then
+        res = res & " (eksik gorunus var)"
+    End If
+
+Cleanup:
+    On Error Resume Next
+    If Not keepOpen Then
+        If Not drw Is Nothing Then
+            If drw.GetPathName <> "" Then swApp.CloseDoc drw.GetPathName Else swApp.CloseDoc drw.GetTitle
+        End If
+        If Not wasOpen Then swApp.CloseDoc model.GetTitle
+    End If
+    MakeDrawing = res
+    Exit Function
+
+Failed:
+    res = "hata: " & Err.Description
+    Resume Cleanup
+End Function
+
+' Gorunus sayisi karari. Ozel eksen (plaka kalinligi / donme ekseni) hangi eksendeyse
+' o eksen bir gorunuste ayrit, digerinde yuz/daire olarak gorunur:
+'   eksen Z veya Y -> on + ust,  eksen X -> on + yan.
+Sub DecideViews(model As Object, docType As Long, dx As Double, dy As Double, dz As Double, _
+                needSide As Boolean, needTop As Boolean, note As String)
+    needSide = True
+    needTop = True
+    note = "3 gorunus"
+    If Not AUTO_VIEW_COUNT Or docType <> swDocPART Then Exit Sub
+
+    Dim ax As Long   ' 0 = X, 1 = Y, 2 = Z, -1 = yok
+    ax = ThinAxis(dx, dy, dz)
+    If ax >= 0 Then
+        note = "2 gorunus (ince plaka)"
+    Else
+        ax = RotationAxis(model, dx, dy, dz)
+        If ax >= 0 Then note = "2 gorunus (donel parca)"
+    End If
+    If ax < 0 Then Exit Sub
+
+    If ax = 0 Then
+        needTop = False
+    Else
+        needSide = False
+    End If
+End Sub
+
+Function ThinAxis(dx As Double, dy As Double, dz As Double) As Long
+    ThinAxis = -1
+    Dim mn As Double, md As Double, ax As Long
+    If dx <= dy And dx <= dz Then
+        mn = dx: md = Min2(dy, dz): ax = 0
+    ElseIf dy <= dx And dy <= dz Then
+        mn = dy: md = Min2(dx, dz): ax = 1
+    Else
+        mn = dz: md = Min2(dx, dy): ax = 2
+    End If
+    If mn / md <= THIN_RATIO Then ThinAxis = ax
+End Function
+
+' Iki kutu boyutu esitse ve o capta, ucuncu eksene paralel bir silindirik yuz varsa donel parcadir.
+Function RotationAxis(model As Object, dx As Double, dy As Double, dz As Double) As Long
+    RotationAxis = -1
+    Dim ax As Long, dia As Double
+    If Near(dy, dz) Then
+        ax = 0: dia = dy
+    ElseIf Near(dx, dz) Then
+        ax = 1: dia = dx
+    ElseIf Near(dx, dy) Then
+        ax = 2: dia = dx
+    Else
+        Exit Function
+    End If
+
+    Dim bodies As Variant, i As Long, faces As Variant, j As Long
+    Dim surf As Object, cp As Variant
+    bodies = model.GetBodies2(0, True)   ' 0 = kati govdeler
+    If Not IsArray(bodies) Then Exit Function
+    For i = 0 To UBound(bodies)
+        faces = bodies(i).GetFaces
+        If IsArray(faces) Then
+            For j = 0 To UBound(faces)
+                Set surf = faces(j).GetSurface
+                If surf.IsCylinder Then
+                    cp = surf.CylinderParams   ' origin(3), eksen(3), yaricap
+                    If Abs(cp(3 + ax)) > 0.999 And Near(2 * cp(6), dia) Then
+                        RotationAxis = ax
+                        Exit Function
+                    End If
+                End If
+            Next
+        End If
+    Next
+End Function
+
+Function Near(a As Double, b As Double) As Boolean
+    Near = Abs(a - b) <= 0.02 * Max2(a, b)
+End Function
+
+' Hazir alim parca mi? Nedenini dondurur, degilse "".
+Function PurchasedReason(model As Object) As String
+    PurchasedReason = ""
+    On Error Resume Next
+
+    Dim tb As Long
+    tb = model.Extension.ToolboxPartType
+    If tb <> 0 Then
+        PurchasedReason = "Toolbox parcasi"
+        Exit Function
+    End If
+
+    Dim hazir As String, valOut As String, resOut As String, wasRes As Boolean
+    hazir = "Haz" & ChrW(305) & "r Al" & ChrW(305) & "m"
+    model.Extension.CustomPropertyManager("").Get5 "TeminSekli", False, valOut, resOut, wasRes
+    If LCase(Trim(resOut)) = LCase(hazir) Then
+        PurchasedReason = "TeminSekli hazir alim"
+        Exit Function
+    End If
+
+    Dim feat As Object, t As String, hasImport As Boolean, hasMade As Boolean
+    Set feat = model.FirstFeature
+    Do While Not feat Is Nothing
+        t = LCase(feat.GetTypeName2)
+        If t = "basebody" Or InStr(t, "import") > 0 Then hasImport = True
+        If InStr(t, "weld") > 0 Or t = "sheetmetal" Or t = "smbaseflange" Or t = "flatpattern" Then hasMade = True
+        Set feat = feat.GetNextFeature
+    Loop
+    If hasImport And Not hasMade Then PurchasedReason = "STEP / ice aktarilmis"
+End Function
+
+' Model gorunusu: once standart ad (*Front, *Isometric), olmazsa yerel addan (dil farki).
+Function CreateModelView(drw As Object, modelPath As String, viewName As String, vn As Variant, _
+                         idx As Long, x As Double, y As Double) As Object
+    Dim v As Object
+    Set v = drw.CreateDrawViewFromModelView3(modelPath, viewName, x, y, 0)
+    If v Is Nothing And IsArray(vn) Then
+        If UBound(vn) >= idx Then Set v = drw.CreateDrawViewFromModelView3(modelPath, vn(idx), x, y, 0)
+    End If
+    Set CreateModelView = v
+End Function
+
+' Izdusum gorunusu: konum on gorunuse gore secilir, tipi sablonun izdusum yontemi belirler.
+Function CreateProjected(drw As Object, parent As Object, x As Double, y As Double) As Object
+    drw.ClearSelection2 True
+    drw.Extension.SelectByID2 parent.Name, "DRAWINGVIEW", 0, 0, 0, False, 0, Nothing, 0
+    Set CreateProjected = drw.CreateUnfoldedViewAt3(x, y, 0, False)
+    drw.ClearSelection2 True
+End Function
+
+Sub UseSheetScaleAt(v As Object, x As Double, y As Double)
+    If v Is Nothing Then Exit Sub
+    v.UseSheetScale = 1
+    Dim pos(1) As Double
+    pos(0) = x
+    pos(1) = y
+    v.Position = pos
+End Sub
+
+Sub SetSheetScale(sheet As Object, p As Variant, num As Double, den As Double)
+    Dim sameProp As Boolean
+    sameProp = False
+    If UBound(p) >= 7 Then sameProp = (p(7) <> 0)
+    sheet.SetProperties2 CLng(p(0)), CLng(p(1)), num, den, (p(4) <> 0), p(5), p(6), sameProp
+End Sub
+
+' ISO 5455 olcekleri: sigan en buyuk olcek secilir.
+Sub PickScale(sMax As Double, num As Double, den As Double)
+    Dim nums As Variant, dens As Variant, i As Long
+    nums = Array(50, 20, 10, 5, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+    dens = Array(1, 1, 1, 1, 1, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000)
+    For i = 0 To UBound(nums)
+        If nums(i) / dens(i) <= sMax * 1.000001 Then
+            num = nums(i)
+            den = dens(i)
+            Exit Sub
+        End If
+    Next
+    num = 1
+    den = 1000
+End Sub
+
+Function ScaleText(num As Double, den As Double) As String
+    ScaleText = CStr(num) & ":" & CStr(den)
+End Function
+
+Function Max2(a As Double, b As Double) As Double
+    If a > b Then Max2 = a Else Max2 = b
+End Function
+
+Function Min2(a As Double, b As Double) As Double
+    If a < b Then Min2 = a Else Min2 = b
+End Function
+
+
+Sub AppInit(ByVal macroName As String)
+    appAuto = False
+    Set appJob = CreateObject("Scripting.Dictionary")
+    appJob.CompareMode = 1
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object, ln As String, k As Long
+    Set f = CreateObject("Scripting.FileSystemObject")
+    p = f.BuildPath(Environ("TEMP"), "MontajEditor_is.txt")
+    If Not f.FileExists(p) Then Exit Sub
+    Set ts = f.OpenTextFile(p, 1, False, -1)
+    If ts Is Nothing Then Exit Sub
+    Do While Not ts.AtEndOfStream
+        ln = ts.ReadLine
+        k = InStr(ln, "=")
+        If k > 1 Then appJob(Trim(Left(ln, k - 1))) = Mid(ln, k + 1)
+    Loop
+    ts.Close
+    If StrComp(AppVal("MACRO", ""), macroName, vbTextCompare) <> 0 Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    f.DeleteFile p, True
+    If Format(Now, "yyyymmddhhnnss") > AppVal("EXPIRES", "0") Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    appAuto = True
+    AppWrite "status=started", False
+End Sub
+
+' Is dosyasindaki deger (yoksa varsayilan)
+Function AppVal(ByVal k As String, ByVal def As String) As String
+    AppVal = def
+    If appJob Is Nothing Then Exit Function
+    If appJob.Exists(k) Then AppVal = appJob(k)
+End Function
+
+' Sonuc dosyasina satir ekler (UTF-16)
+Sub AppWrite(ByVal s As String, ByVal append As Boolean)
+    If Not appAuto Then Exit Sub
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object
+    p = AppVal("RESULT", "")
+    If p = "" Then Exit Sub
+    Set f = CreateObject("Scripting.FileSystemObject")
+    If append And f.FileExists(p) Then
+        Set ts = f.OpenTextFile(p, 8, True, -1)
+    Else
+        Set ts = f.CreateTextFile(p, True, True)
+    End If
+    If ts Is Nothing Then Exit Sub
+    ts.WriteLine s
+    ts.Close
+End Sub
+
+' MsgBox yerine. Otomatik modda mesaj sonuca yazilir ve autoAns doner.
+Function AppMsg(ByVal prompt As String, Optional ByVal buttons As Long = 0, Optional ByVal title As String = "", Optional ByVal autoAns As Long = 1) As Long
+    If appAuto Then
+        AppWrite "msg=" & Replace(Replace(prompt, vbCrLf, "\n"), vbLf, "\n"), True
+        AppMsg = autoAns
+    Else
+        AppMsg = MsgBox(prompt, buttons, title)
+    End If
+End Function
+
+' InputBox yerine. Otomatik modda is dosyasindaki key degeri doner.
+Function AppText(ByVal prompt As String, ByVal title As String, ByVal def As String, ByVal key As String) As String
+    If appAuto Then
+        AppText = AppVal(key, def)
+    Else
+        AppText = InputBox(prompt, title, def)
+    End If
+End Function
+
+' Is dosyasindaki OPT.<ANAHTAR>=deger satirlarini ayar sozlugune yazar
+Sub AppOverlay(o As Object)
+    If Not appAuto Then Exit Sub
+    Dim k As Variant
+    For Each k In appJob.Keys
+        If UCase(Left(CStr(k), 4)) = "OPT." Then o(UCase(Mid(CStr(k), 5))) = appJob(k)
+    Next
+End Sub
+
+' Makro sonu: durum ve rapor dosyasi
+Sub AppDone(ByVal status As String, Optional ByVal report As String = "")
+    If report <> "" Then AppWrite "report=" & report, True
+    AppWrite "status=" & status, True
+End Sub
+
+' Evet/Hayir sorusunun otomatik cevabi: is dosyasinda key = yesValue ise Evet, degilse Hayir
+Function AppYN(ByVal key As String, ByVal yesValue As String, ByVal def As String) As Long
+    If StrComp(AppVal(key, def), yesValue, vbTextCompare) = 0 Then AppYN = vbYes Else AppYN = vbNo
+End Function

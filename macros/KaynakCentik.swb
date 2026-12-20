@@ -1,0 +1,1869 @@
+' KaynakCentik.swb
+' Kaynakli konstruksiyonda (Weldments > Structural Member) profillerin birlestigi yerlere
+' erkek-disi centik (tirnak-yuva) acar:
+'   - Ucu baska bir profilin yan yuzune dayanan profil ERKEK olur: ucuna tirnak (sekme) cikar.
+'   - Uzerine dayanilan profil DISI olur: yan yuzune tirnagin girecegi yuva (delik) acilir.
+'   - Tirnaklar erkek profilin duvarlarindan cikar, kalinligi duvar kalinligidir.
+'     Yuva, disi profilin duvarindan iceri tirnak boyu kadar (varsayilan: duvar boyunca) acilir.
+'   - Profil olculeri (dis olcu, et kalinligi) govdelerden otomatik okunur. Ayar penceresinde
+'     hangi profillerin islenecegi, tirnak genisligi/adedi/boyu, yuva boslugu ve kenar payi secilir.
+'   - Gonye (miter) birlesimler, yuvarlak profiller ve kirpilmamis (ic ice) profiller atlanir, raporda yazilir.
+'   - Her birlesim icin "Yuva <erkek> - <disi>" (kesme) ve "Tirnak <erkek> - <disi>" (ekstruzyon)
+'     ozelligi eklenir. Tekrar calistirinca yuvasi acilmis birlesimler atlanir.
+' Calistirma: kaynakli parcayi ac, Tools > Macro > Run > dosya turu *.swb > bu dosyayi sec.
+'   Once bir govde/yuz secersen "Sadece secili govdeler" secenegiyle yalniz onlarin birlesimleri islenir.
+' Once "Deneme modu" ile calistir: hicbir sey degismez, bulunan birlesimler raporda listelenir.
+
+Option Explicit
+
+Const swDocPART As Long = 1
+Const swDocASSEMBLY As Long = 2
+Const swSolidBody As Long = 0
+Const swSelEDGES As Long = 1
+Const swSelFACES As Long = 2
+Const swSelSOLIDBODIES As Long = 76
+Const REG_APP As String = "SWMacros"
+Const REG_SEC As String = "KaynakCentik"
+Const MAXWALL_MM As Double = 12     ' bundan kalin "duvar" dolu profil sayilir, tirnak acilmaz
+Const TOLP As Double = 0.00002      ' nokta yuzeyde mi (m)
+Const TOLA As Double = 0.9999       ' paralellik (cos)
+
+Dim swApp As Object
+Dim fso As Object
+Dim opt As Object
+Dim defs As Object
+Dim skipDirs As Variant
+Dim MACRO_TITLE As String
+Dim doc As Object
+Dim mu As Object
+Dim logText As String
+Dim hasSel As Boolean
+
+' Govdeler
+Dim nB As Long
+Dim bName() As String, bProf() As String, bSize() As String
+Dim bMember() As Boolean, bSel() As Boolean
+Dim bVtx() As Variant
+
+' Duzlemsel yuzler
+Dim nFc As Long
+Dim fcBody() As Long
+Dim fcObj() As Object
+Dim fcN() As Variant, fcP() As Variant, fcAxis() As Variant
+Dim fcLines() As Variant
+Dim fcW() As Double, fcH() As Double
+Dim fcEnd() As Boolean, fcRound() As Boolean
+Dim fcWalls() As Variant
+
+' Birlesimler
+Dim joints As Collection
+Dim skipNotes As String
+Dim skWhy As String
+Dim errLog As String
+Dim stage As String
+
+' ================= UYGULAMADAN CALISTIRMA (Montaj Editoru) =================
+' Uygulama makroyu calistirmadan once %TEMP%\MontajEditor_is.txt is dosyasini yazar
+' (UTF-16, satir basina ANAHTAR=deger). MACRO bu makronun adi ve EXPIRES gecmemisse
+' makro OTOMATIK modda calisir: pencere ve soru kutusu acmaz, degerleri is dosyasindan alir,
+' mesajlari RESULT dosyasina yazar. Is dosyasi okununca silinir. Elle calistirmada hicbir sey degismez.
+Dim appAuto As Boolean
+Dim appJob As Object
+
+Sub main()
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    MACRO_TITLE = TR("Kaynak {C}enti{g}i")
+    AppInit "KaynakCentik"
+
+    Set doc = swApp.ActiveDoc
+    If doc Is Nothing Then
+        AppMsg TR("A{c}{i}k par{c}a yok. Kaynakl{i} (weldment) par{c}ay{i} a{c} ve makroyu yeniden {c}al{i}{s}t{i}r."), vbExclamation, MACRO_TITLE
+        AppDone "error"
+        Exit Sub
+    End If
+    If doc.GetType <> swDocPART Then
+        AppMsg TR("Bu makro par{c}a (.SLDPRT) i{c}inde {c}al{i}{s}{i}r. Kaynakl{i} par{c}ay{i} ayr{i} pencerede a{c}."), vbExclamation, MACRO_TITLE
+        AppDone "error"
+        Exit Sub
+    End If
+    Set mu = swApp.GetMathUtility
+    errLog = ""
+    stage = "baslangic"
+    On Error GoTo MainCrash
+
+    InitDefaults
+    LoadOpt
+    AppOverlay opt
+
+    ' Secili govdeler (pencere acilmadan once okunur)
+    stage = "govde tarama"
+    ScanBodies
+    If nB < 2 Then
+        AppMsg TR("Par{c}ada en az iki kat{i} g{o}vde olmal{i} (yap{i}sal elemanlar)."), vbExclamation, MACRO_TITLE
+        AppDone "error"
+        Exit Sub
+    End If
+    ReadSelection
+    If Not hasSel Then opt("SCOPE") = "all"
+
+    Dim r As Integer
+    If appAuto Then r = 1 Else r = ShowSettings()
+    If r = 0 Then Exit Sub
+    If r = -1 Then
+        If Not OldPrompts() Then Exit Sub
+    End If
+    If Not appAuto Then SaveSettings
+
+    ' Plan
+    stage = "birlesim arama"
+    FindJoints
+    Dim nJ As Long, nT As Long, j As Object
+    nJ = 0: nT = 0
+    For Each j In joints
+        If j("status") = "" Then
+            nJ = nJ + 1
+            nT = nT + j("tabs").Count
+        End If
+    Next
+
+    logText = ""
+    Dim dry As Boolean
+    dry = OptOn("DRYRUN")
+    If nJ = 0 Then
+        Dim rp0 As String
+        rp0 = WriteOut()
+        If rp0 <> "" Then rp0 = vbCrLf & vbCrLf & "Rapor: " & rp0
+        Dim pt0 As String
+        pt0 = PlanText()
+        If Len(pt0) > 1500 Then pt0 = Left(pt0, 1500) & vbCrLf & "..."
+        rp0 = rp0 & vbCrLf & vbCrLf & pt0
+        AppMsg TR("{C}entik a{c}{i}lacak birle{s}im bulunamad{i}. Profil filtresini, kapsam{i} ve profillerin k{i}rp{i}ld{i}{g}{i}n{i} (Trim/Extend) kontrol et.") & rp0, vbInformation, MACRO_TITLE
+        AppDone "ok"
+        Exit Sub
+    End If
+
+    If Not dry Then
+        If AppMsg(nJ & TR(" birle{s}imde toplam ") & nT & TR(" t{i}rnak ve yuva a{c}{i}lacak.") & vbCrLf & vbCrLf & _
+                  TR("Devam edilsin mi? (Geri almak i{c}in Ctrl+Z ya da {o}zellikleri silebilirsin.)"), vbOKCancel + vbQuestion, MACRO_TITLE, vbOK) <> vbOK Then Exit Sub
+        stage = "cizim"
+        Execute
+    End If
+    stage = "rapor"
+
+    Dim okN As Long, failN As Long, doneN As Long
+    For Each j In joints
+        If j("status") = "ok" Then okN = okN + 1
+        If j("status") = "fail" Then failN = failN + 1
+        If j("status") = "done" Then doneN = doneN + 1
+    Next
+
+    Dim msg As String, rp As String
+    If dry Then
+        msg = TR("DENEME MODU: hi{c}bir {s}ey de{g}i{s}tirilmedi.") & vbCrLf & nJ & TR(" birle{s}im, ") & nT & TR(" t{i}rnak bulundu.")
+    Else
+        msg = okN & TR(" birle{s}imde {c}entik a{c}{i}ld{i}.")
+        If doneN > 0 Then msg = msg & vbCrLf & doneN & TR(" birle{s}im zaten {c}entikliydi (atland{i}).")
+        If failN > 0 Then msg = msg & vbCrLf & failN & TR(" birle{s}imde hata oldu (raporda).")
+    End If
+    rp = WriteOut()
+    If rp <> "" Then msg = msg & vbCrLf & vbCrLf & "Rapor: " & rp
+    AppMsg msg, vbInformation, MACRO_TITLE
+    AppDone "ok", rp
+    Exit Sub
+MainCrash:
+    LogErr stage, "MAKRO HATASI " & Err.Number & ": " & Err.Description
+    Resume CrashOut
+CrashOut:
+    On Error Resume Next
+    doc.SketchManager.AddToDB = False
+    Dim rpc As String
+    rpc = WriteOut()
+    If rpc <> "" Then rpc = vbCrLf & vbCrLf & "Rapor: " & rpc
+    AppMsg TR("Makro hata verdi (") & stage & "): " & vbCrLf & errLog & rpc, vbCritical, MACRO_TITLE
+    AppDone "error", rpc
+End Sub
+
+' Hata gunlugu (rapora yazilir)
+Sub LogErr(ByVal where As String, ByVal msg As String)
+    errLog = errLog & "  " & Format(Now, "hh:nn:ss") & "  " & where & ": " & msg & vbCrLf
+End Sub
+
+' ================= AYARLAR =================
+Sub InitDefaults()
+    Set defs = CreateObject("Scripting.Dictionary")
+    defs.CompareMode = 1
+    defs("SCOPE") = "all"
+    defs("MEMBERS") = "1"
+    defs("PROFILE") = ""
+    defs("WALLS") = "all"
+    defs("TABN") = "1"
+    defs("TABW") = "0"
+    defs("TABLEN") = "0"
+    defs("CLR") = "0.2"
+    defs("MARGIN") = "1"
+    defs("GAPMAX") = "0.5"
+    defs("DRYRUN") = "0"
+    defs("REPORT") = "1"
+End Sub
+
+Function ShowSettings() As Integer
+    Dim s As String, ps As String, res As String
+    ShowSettings = -1
+    On Error GoTo Fail
+    ps = TempPath("KaynakCentik_ayar.ps1")
+    res = TempPath("KaynakCentik_ayar.txt")
+    If fso.FileExists(res) Then fso.DeleteFile res, True
+
+    s = ""
+    PsHead s, res, TR("Profil birle{s}imlerine erkek-di{s}i {c}entik (t{i}rnak-yuva) a{c}ar. Se{c}imler hat{i}rlan{i}r.")
+    AddRaw s, "$PN = @(" & ProfileList(False) & ")"
+    AddRaw s, "$PL = @(" & ProfileList(True) & ")"
+    If hasSel Then AddLn s, "$HASSEL = $true" Else AddLn s, "$HASSEL = $false"
+    AddLn s, "$KEEP = @('SCOPE', 'PROFILE')"
+    AddLn s, "function Sync { }"
+
+    ' --- Sekme 1: Genel ---
+    AddLn s, "$p = NewTab 'Genel'"
+    AddLn s, "Sec $p 'Hangi birle{s}imler'"
+    AddLn s, "Radio $p 'SCOPE' 'Kapsam' @(@('all', 'T{u}m par{c}a'), @('sel', 'Sadece se{c}ili g{o}vdeler')) 'Se{c}ili g{o}vdeler: makroyu {c}al{i}{s}t{i}rmadan {o}nce SolidWorks te se{c}ti{g}in g{o}vdelerin (ya da y{u}zlerinin) birle{s}imleri.'"
+    AddLn s, "if (-not $HASSEL) { $R['SCOPE'][1].Enabled = $false; $R['SCOPE'][0].Checked = $true }"
+    AddLn s, "Chk $p 'MEMBERS' 'Sadece yap{i}sal elemanlar (Structural Member)' 'Kapal{i}ysa u{c} kapa{g}{i}, k{o}{s}ebent plakas{i}, ayak tablas{i} gibi di{g}er g{o}vdeler de di{s}i/erkek olabilir.'"
+    AddLn s, "Sec $p 'Profiller'"
+    AddLn s, "Txt $p 'PROFILE' 'Sadece bu profiller (bo{s} = hepsi)' 'Listeden i{s}aretle ya da {o}l{c}{u}y{u} yaz, birden fazlas{i} i{c}in noktal{i} virg{u}l: 40x40x2;30x30x2. Erkek ya da di{s}i profil e{s}le{s}irse birle{s}im i{s}lenir.' '' 300"
+    AddLn s, "$clb = New-Object System.Windows.Forms.CheckedListBox; $clb.CheckOnClick = $true; $clb.Width = 590; $clb.Height = 120; $clb.Margin = (Pad 2 2 6 2); foreach ($it in $PL) { [void]$clb.Items.Add($it) }; $p.Controls.Add($clb)"
+    AddLn s, "$cur = @((GetVal 'PROFILE') -split ';' | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ }); for ($i = 0; $i -lt $PN.Count; $i++) { if ($cur -contains $PN[$i].ToLower()) { $clb.SetItemChecked($i, $true) } }"
+    AddLn s, "$clb.Add_ItemCheck({ param($s2, $e2) $sel = @(); for ($i = 0; $i -lt $clb.Items.Count; $i++) { $on = $clb.GetItemChecked($i); if ($i -eq $e2.Index) { $on = ($e2.NewValue -eq [System.Windows.Forms.CheckState]::Checked) }; if ($on) { $sel += $PN[$i] } }; $C['PROFILE'].Text = ($sel -join ';') })"
+    AddLn s, "Desc $p 'Liste par{c}adaki g{o}vdelerden okunan {o}l{c}{u}lerdir: d{i}{s} {o}l{c}{u} x d{i}{s} {o}l{c}{u} x et kal{i}nl{i}{g}{i} (mm), adet ve profil k{u}t{u}phanesindeki ad{i}.'"
+
+    ' --- Sekme 2: Tirnak ---
+    AddLn s, "$p = NewTab 'T{i}rnak (erkek)'"
+    AddLn s, "Desc $p 'T{i}rnak, erkek profilin ucundaki duvardan {c}{i}kar; kal{i}nl{i}{g}{i} o duvar{i}n et kal{i}nl{i}{g}{i}d{i}r.'"
+    AddLn s, "Txt $p 'TABW' 'T{i}rnak geni{s}li{g}i (mm, 0 = otomatik)' 'Otomatik: duvar{i}n d{u}z k{i}sm{i}n{i}n y{u}zde 40 {i}, en {c}ok 25 mm.' '' 120"
+    AddLn s, "Txt $p 'TABN' 'Her duvarda t{i}rnak adedi' 'Uzun duvarlarda 2 ya da 3 yaz. S{i}{g}mazsa adet kendili{g}inden azal{i}r.' '' 120"
+    AddLn s, "Txt $p 'TABLEN' 'T{i}rnak boyu (mm, 0 = di{s}inin et kal{i}nl{i}{g}{i})' 'T{i}rna{g}{i}n di{s}i profile ne kadar girece{g}i. 0: duvar{i} tam ge{c}er, i{c} y{u}zeyle ayn{i} hizada biter. Kaynak i{c}in duvardan daha k{i}sa da verebilirsin.' '' 120"
+    AddLn s, "Radio $p 'WALLS' 'Hangi duvarlarda t{i}rnak olsun' @(@('all', 'S{i}{g}an t{u}m duvarlar'), @('along', 'Di{s}i profil boyunca uzananlar'), @('across', 'Di{s}i profile dik olanlar')) 'Ayn{i} {o}l{c}{u}deki iki kutu profilde di{s}inin k{o}{s}e rady{u}s{u}ne denk gelen duvarlar zaten atlan{i}r.'"
+
+    ' --- Sekme 3: Yuva ---
+    AddLn s, "$p = NewTab 'Yuva (di{s}i)'"
+    AddLn s, "Txt $p 'CLR' 'Yuva bo{s}lu{g}u (mm, her kenarda)' 'Yuva t{i}rnaktan her y{o}nde bu kadar b{u}y{u}k a{c}{i}l{i}r. Lazer i{c}in 0.1 - 0.3 mm. En az 0.05 mm.' '' 120"
+    AddLn s, "Txt $p 'MARGIN' 'Kenar pay{i} (mm)' 'Yuvan{i}n di{s}i y{u}z{u}n kenar{i}na ve t{i}rna{g}{i}n duvar k{o}{s}esine en az bu kadar uzak olmas{i} gerekir; daha yak{i}nsa o t{i}rnak atlan{i}r.' '' 120"
+    AddLn s, "Txt $p 'GAPMAX' 'En b{u}y{u}k kaynak aral{i}{g}{i} (mm)' 'Erke{g}in ucu ile di{s}inin y{u}z{u} aras{i}nda bu kadar bo{s}luk olsa da birle{s}im say{i}l{i}r, t{i}rnak bo{s}luk kadar uzat{i}l{i}r.' '' 120"
+
+    ' --- Sekme 4: Diger ---
+    AddLn s, "$p = NewTab 'Di{g}er'"
+    AddLn s, "Chk $p 'DRYRUN' 'Deneme modu (hi{c}bir {s}ey de{g}i{s}mez)' 'Bulunan birle{s}imler, t{i}rnak say{i}lar{i} ve atlanan yerler sadece rapora yaz{i}l{i}r. {I}lk seferde a{c}{i}k {c}al{i}{s}t{i}r.'"
+    AddLn s, "Chk $p 'REPORT' 'Rapor dosyas{i} olu{s}tur' 'Par{c}an{i}n klas{o}r{u}ne KaynakCentik_rapor.txt yaz{i}l{i}r.'"
+
+    ' --- Dugmeler ---
+    AddLn s, "$bOk.Add_Click({"
+    AddLn s, "  foreach ($k in 'TABW', 'TABLEN', 'MARGIN', 'GAPMAX') { $n = Num $k; if ($null -eq $n -or $n -lt 0 -or $n -gt 200) { $tabs.SelectedIndex = 1; if ($k -eq 'MARGIN' -or $k -eq 'GAPMAX') { $tabs.SelectedIndex = 2 }; $C[$k].Focus(); Warn 'Say{i} girilmeli (0 ya da daha b{u}y{u}k).'; return } }"
+    AddLn s, "  $n = Num 'TABN'; if ($null -eq $n -or $n -lt 1 -or $n -gt 20 -or $n -ne [math]::Floor($n)) { $tabs.SelectedIndex = 1; $C['TABN'].Focus(); Warn 'T{i}rnak adedi 1 ile 20 aras{i}nda tam say{i} olmal{i}.'; return }"
+    AddLn s, "  $n = Num 'CLR'; if ($null -eq $n -or $n -lt 0.05 -or $n -gt 5) { $tabs.SelectedIndex = 2; $C['CLR'].Focus(); Warn 'Yuva bo{s}lu{g}u 0.05 ile 5 mm aras{i}nda olmal{i}.'; return }"
+    AddLn s, "  Done"
+    AddLn s, "})"
+    PsTail s
+
+    ShowSettings = RunPs(s, ps, res)
+    Exit Function
+Fail:
+    ShowSettings = -1
+End Function
+
+' Pencere acilamazsa soru kutulari
+Function OldPrompts() As Boolean
+    Dim t As String
+    OldPrompts = False
+    t = AppText(TR("T{i}rnak geni{s}li{g}i (mm, 0 = otomatik):"), MACRO_TITLE, opt("TABW"), "OPT.TABW")
+    If t = "" Then Exit Function
+    opt("TABW") = t
+    t = AppText(TR("T{i}rnak boyu (mm, 0 = di{s}inin et kal{i}nl{i}{g}{i}):"), MACRO_TITLE, opt("TABLEN"), "OPT.TABLEN")
+    If t = "" Then Exit Function
+    opt("TABLEN") = t
+    t = AppText(TR("Yuva bo{s}lu{g}u (mm, her kenarda):"), MACRO_TITLE, opt("CLR"), "OPT.CLR")
+    If t = "" Then Exit Function
+    opt("CLR") = t
+    t = AppText(TR("Sadece bu profiller (bo{s} = hepsi, {o}rnek 40x40x2):"), MACRO_TITLE, opt("PROFILE"), "OPT.PROFILE")
+    opt("PROFILE") = t
+    If AppMsg(TR("Deneme modu? (Evet = hi{c}bir {s}ey de{g}i{s}mez, sadece rapor)"), vbYesNo + vbQuestion, MACRO_TITLE, vbNo) = vbYes Then opt("DRYRUN") = "1" Else opt("DRYRUN") = "0"
+    OldPrompts = True
+End Function
+
+' Pencere icin profil listesi: anahtarlar ya da etiketler (PowerShell dizi icerigi)
+Function ProfileList(labels As Boolean) As String
+    Dim keys As Object, i As Long, k As Variant, r As String, lb As String
+    Set keys = CreateObject("Scripting.Dictionary")
+    keys.CompareMode = 1
+    For i = 0 To nB - 1
+        If bSize(i) <> "" Then
+            If keys.Exists(bSize(i)) Then
+                keys(bSize(i)) = Array(keys(bSize(i))(0) + 1, keys(bSize(i))(1))
+            Else
+                keys(bSize(i)) = Array(1, bProf(i))
+            End If
+        End If
+    Next
+    r = ""
+    For Each k In keys.Keys
+        If labels Then
+            lb = k & "   (" & keys(k)(0) & " adet)"
+            If keys(k)(1) <> "" Then lb = lb & "   " & keys(k)(1)
+        Else
+            lb = CStr(k)
+        End If
+        If r <> "" Then r = r & ", "
+        r = r & PsQ(lb)
+    Next
+    ProfileList = r
+End Function
+
+' ================= GOVDE VE YUZ TARAMA =================
+Sub ScanBodies()
+    Dim bodies As Variant, i As Long, bd As Object
+    nB = 0: nFc = 0
+    On Error Resume Next
+    bodies = doc.GetBodies2(swSolidBody, True)
+    On Error GoTo 0
+    If Not IsArray(bodies) Then Exit Sub
+    nB = UBound(bodies) + 1
+    ReDim bName(nB - 1): ReDim bProf(nB - 1): ReDim bSize(nB - 1)
+    ReDim bMember(nB - 1): ReDim bSel(nB - 1): ReDim bVtx(nB - 1)
+    ReDim fcBody(0): ReDim fcObj(0): ReDim fcN(0): ReDim fcP(0): ReDim fcAxis(0)
+    ReDim fcLines(0): ReDim fcW(0): ReDim fcH(0): ReDim fcEnd(0): ReDim fcRound(0): ReDim fcWalls(0)
+    For i = 0 To nB - 1
+        Set bd = bodies(i)
+        bName(i) = bd.Name
+        ReadMember bd, i
+        bVtx(i) = BodyPoints(bd)
+        ScanFaces bd, i
+    Next
+    ClassifyFaces
+End Sub
+
+' Yapisal eleman mi, profil adi (kutuphane dosyasi + konfigurasyon)
+Sub ReadMember(bd As Object, i As Long)
+    Dim feats As Variant, k As Long, fdef As Object, pp As String, cf As String
+    bMember(i) = False
+    bProf(i) = ""
+    On Error Resume Next
+    feats = bd.GetFeatures
+    If Not IsArray(feats) Then Exit Sub
+    For k = 0 To UBound(feats)
+        If InStr(1, feats(k).GetTypeName2, "WeldMember", vbTextCompare) > 0 Then
+            bMember(i) = True
+            Set fdef = Nothing
+            Set fdef = feats(k).GetDefinition
+            If Not fdef Is Nothing Then
+                pp = "": cf = ""
+                pp = fdef.WeldmentProfilePath
+                cf = fdef.ConfigurationName
+                If pp <> "" Then bProf(i) = fso.GetBaseName(pp)
+                If cf <> "" Then bProf(i) = Trim(bProf(i) & " " & cf)
+            End If
+            Exit For
+        End If
+    Next
+End Sub
+
+' Govdenin kose noktalari (kenar uclari)
+Function BodyPoints(bd As Object) As Variant
+    Dim edges As Variant, k As Long, vx As Object, pts() As Variant, n As Long
+    ReDim pts(0)
+    n = 0
+    On Error Resume Next
+    edges = bd.GetEdges
+    If IsArray(edges) Then
+        For k = 0 To UBound(edges)
+            Set vx = Nothing
+            Set vx = edges(k).GetStartVertex
+            If Not vx Is Nothing Then
+                ReDim Preserve pts(n): pts(n) = ToV(vx.GetPoint): n = n + 1
+            End If
+            Set vx = Nothing
+            Set vx = edges(k).GetEndVertex
+            If Not vx Is Nothing Then
+                ReDim Preserve pts(n): pts(n) = ToV(vx.GetPoint): n = n + 1
+            End If
+        Next
+    End If
+    If n = 0 Then BodyPoints = Empty Else BodyPoints = pts
+End Function
+
+Sub ScanFaces(bd As Object, i As Long)
+    Dim faces As Variant, k As Long, fc As Object, sf As Object, pl As Variant, isPl As Boolean
+    On Error Resume Next
+    faces = bd.GetFaces
+    If Not IsArray(faces) Then Exit Sub
+    For k = 0 To UBound(faces)
+        Set fc = faces(k)
+        Set sf = Nothing
+        Set sf = fc.GetSurface
+        isPl = False
+        If Not sf Is Nothing Then isPl = sf.IsPlane
+        If isPl Then
+            pl = sf.PlaneParams
+            ReDim Preserve fcBody(nFc): ReDim Preserve fcObj(nFc): ReDim Preserve fcN(nFc): ReDim Preserve fcP(nFc)
+            ReDim Preserve fcAxis(nFc): ReDim Preserve fcLines(nFc): ReDim Preserve fcW(nFc): ReDim Preserve fcH(nFc)
+            ReDim Preserve fcEnd(nFc): ReDim Preserve fcRound(nFc): ReDim Preserve fcWalls(nFc)
+            fcBody(nFc) = i
+            Set fcObj(nFc) = fc
+            fcN(nFc) = VUnit(ToV(fc.Normal))
+            fcP(nFc) = V3(CDbl(pl(3)), CDbl(pl(4)), CDbl(pl(5)))
+            ReadLoops nFc
+            nFc = nFc + 1
+        End If
+    Next
+End Sub
+
+' Yuzun dogru kenarlari: Array(a, b, disKenarMi); en uzun dis kenar = eksen; duzlem ici olculer
+Sub ReadLoops(k As Long)
+    Dim loops As Variant, li As Long, eds As Variant, ei As Long, cv As Object
+    Dim va As Object, vb As Object, isOut As Boolean, isLn As Boolean
+    Dim lns() As Variant, nL As Long, best As Double, ax As Variant, pa As Variant, pb As Variant
+    Dim outPts() As Variant, nP As Long
+    ReDim lns(0): ReDim outPts(0)
+    nL = 0: nP = 0: best = 0: ax = Empty
+    fcRound(k) = False
+    On Error Resume Next
+    loops = fcObj(k).GetLoops
+    If IsArray(loops) Then
+        For li = 0 To UBound(loops)
+            isOut = loops(li).IsOuter
+            eds = loops(li).GetEdges
+            If IsArray(eds) Then
+                For ei = 0 To UBound(eds)
+                    Set cv = Nothing: Set va = Nothing: Set vb = Nothing
+                    Set cv = eds(ei).GetCurve
+                    Set va = eds(ei).GetStartVertex
+                    Set vb = eds(ei).GetEndVertex
+                    If va Is Nothing Or vb Is Nothing Then
+                        If isOut Then fcRound(k) = True
+                    Else
+                        pa = ToV(va.GetPoint)
+                        pb = ToV(vb.GetPoint)
+                        If isOut Then
+                            ReDim Preserve outPts(nP + 1): outPts(nP) = pa: outPts(nP + 1) = pb: nP = nP + 2
+                        End If
+                        isLn = False
+                        If Not cv Is Nothing Then isLn = cv.IsLine
+                        If isLn And VLen(VSub(pb, pa)) > 0.0001 Then
+                            ReDim Preserve lns(nL): lns(nL) = Array(pa, pb, isOut): nL = nL + 1
+                            If isOut And VLen(VSub(pb, pa)) > best Then
+                                best = VLen(VSub(pb, pa))
+                                ax = VUnit(VSub(pb, pa))
+                            End If
+                        End If
+                    End If
+                Next
+            End If
+        Next
+    End If
+    On Error GoTo 0
+    If nL = 0 Then fcLines(k) = Empty Else fcLines(k) = lns
+    fcAxis(k) = ax
+    fcW(k) = 0: fcH(k) = 0
+    If IsArray(ax) And nP > 0 Then
+        Dim e2 As Variant, i As Long, mn1 As Double, mx1 As Double, mn2 As Double, mx2 As Double, u As Double, w As Double
+        e2 = VUnit(VCross(fcN(k), ax))
+        mn1 = 1E+30: mx1 = -1E+30: mn2 = 1E+30: mx2 = -1E+30
+        For i = 0 To nP - 1
+            u = VDot(outPts(i), ax): w = VDot(outPts(i), e2)
+            If u < mn1 Then mn1 = u
+            If u > mx1 Then mx1 = u
+            If w < mn2 Then mn2 = w
+            If w > mx2 Then mx2 = w
+        Next
+        fcW(k) = mx1 - mn1
+        fcH(k) = mx2 - mn2
+    End If
+End Sub
+
+' Uc yuzu: govdenin normal yonundeki en uc noktasinda ve govde o yonde kesitten uzun
+Sub ClassifyFaces()
+    Dim k As Long, b As Long, pts As Variant, i As Long, d As Double, mn As Double, mx As Double, off As Double, sz As Double
+    For k = 0 To nFc - 1
+        fcEnd(k) = False
+        fcWalls(k) = Empty
+        b = fcBody(k)
+        pts = bVtx(b)
+        If IsArray(pts) Then
+            mn = 1E+30: mx = -1E+30
+            For i = 0 To UBound(pts)
+                d = VDot(pts(i), fcN(k))
+                If d < mn Then mn = d
+                If d > mx Then mx = d
+            Next
+            off = VDot(fcP(k), fcN(k))
+            sz = Max2(fcW(k), fcH(k))
+            If Abs(mx - off) < 0.0001 And sz > 0 And (mx - mn) > 1.1 * sz Then fcEnd(k) = True
+            If fcRound(k) And Abs(mx - off) < 0.0001 And sz = 0 Then fcEnd(k) = True
+        End If
+        If fcEnd(k) And Not fcRound(k) Then fcWalls(k) = FaceWalls(k)
+    Next
+    ' Govde olcusu: uc yuzunden dis olcu x dis olcu x et kalinligi
+    For b = 0 To nB - 1
+        bSize(b) = ""
+        For k = 0 To nFc - 1
+            If fcBody(k) = b And fcEnd(k) Then
+                If fcRound(k) Then
+                    bSize(b) = "yuvarlak"
+                ElseIf IsArray(fcWalls(k)) Then
+                    bSize(b) = SizeKey(fcW(k), fcH(k), MinWall(fcWalls(k)))
+                    Exit For
+                End If
+            End If
+        Next
+    Next
+End Sub
+
+' Uc yuzundeki duvarlar: her dis dogru kenar icin paralel en yakin kenar = et kalinligi
+' Duvar = Array(a, d, m, s0, s1, t): a kenar baslangici, d kenar yonu, m yuzun icine dogru,
+' [s0, s1] duvarin duz kismi (d boyunca), t et kalinligi
+Function FaceWalls(k As Long) As Variant
+    Dim lns As Variant, i As Long, j As Long, a As Variant, b As Variant, d As Variant, m As Variant
+    Dim L As Double, a2 As Variant, b2 As Variant, d2 As Variant, off As Double, u1 As Double, u2 As Double
+    Dim lo As Double, hi As Double, bestT As Double, bs0 As Double, bs1 As Double
+    Dim walls() As Variant, nW As Long, w As Long, dup As Boolean, cen As Variant, cen2 As Variant
+    lns = fcLines(k)
+    FaceWalls = Empty
+    If Not IsArray(lns) Then Exit Function
+    ReDim walls(0)
+    nW = 0
+    For i = 0 To UBound(lns)
+        If lns(i)(2) Then
+            a = lns(i)(0): b = lns(i)(1)
+            L = VLen(VSub(b, a))
+            d = VUnit(VSub(b, a))
+            m = VUnit(VCross(fcN(k), d))
+            If Not OnFace(fcObj(k), VAdd(VAdd(a, VMul(d, L / 2)), VMul(m, 0.0001))) Then
+                m = VMul(m, -1)
+                If Not OnFace(fcObj(k), VAdd(VAdd(a, VMul(d, L / 2)), VMul(m, 0.0001))) Then m = Empty
+            End If
+            If IsArray(m) Then
+                bestT = 1E+30
+                For j = 0 To UBound(lns)
+                    If j <> i Then
+                        a2 = lns(j)(0): b2 = lns(j)(1)
+                        d2 = VUnit(VSub(b2, a2))
+                        If Abs(VDot(d, d2)) > TOLA Then
+                            off = VDot(VSub(a2, a), m)
+                            If off > 0.00001 And off < bestT Then
+                                u1 = VDot(VSub(a2, a), d): u2 = VDot(VSub(b2, a), d)
+                                lo = Max2(0, Min2(u1, u2)): hi = Min2(L, Max2(u1, u2))
+                                If hi - lo > 0.0001 Then
+                                    bestT = off: bs0 = lo: bs1 = hi
+                                End If
+                            End If
+                        End If
+                    End If
+                Next
+                If bestT < 1E+29 And bestT * 1000 <= MAXWALL_MM And (bs1 - bs0) >= 2 * bestT Then
+                    cen = VAdd(VAdd(a, VMul(d, (bs0 + bs1) / 2)), VMul(m, bestT / 2))
+                    dup = False
+                    For w = 0 To nW - 1
+                        If Abs(VDot(d, walls(w)(1))) > TOLA Then
+                            cen2 = VAdd(VAdd(walls(w)(0), VMul(walls(w)(1), (walls(w)(3) + walls(w)(4)) / 2)), VMul(walls(w)(2), walls(w)(5) / 2))
+                            If VLen(VSub(cen, cen2)) < bestT Then dup = True
+                        End If
+                    Next
+                    If Not dup And OnFace(fcObj(k), cen) Then
+                        ReDim Preserve walls(nW)
+                        walls(nW) = Array(a, d, m, bs0, bs1, bestT)
+                        nW = nW + 1
+                    End If
+                End If
+            End If
+        End If
+    Next
+    If nW > 0 Then FaceWalls = walls
+End Function
+
+Function MinWall(walls As Variant) As Double
+    Dim i As Long
+    MinWall = 1E+30
+    For i = 0 To UBound(walls)
+        If walls(i)(5) < MinWall Then MinWall = walls(i)(5)
+    Next
+End Function
+
+Function SizeKey(ByVal w As Double, ByVal h As Double, ByVal t As Double) As String
+    Dim x As Double
+    If h > w Then x = w: w = h: h = x
+    SizeKey = Mm(w) & "x" & Mm(h) & "x" & Mm(t)
+End Function
+
+' Metre -> mm metni (0.1 mm hassas, nokta ile)
+Function Mm(ByVal v As Double) As String
+    Dim r As String
+    r = Replace(Format(Round(v * 1000, 1), "0.0"), ",", ".")
+    If Right(r, 2) = ".0" Then r = Left(r, Len(r) - 2)
+    Mm = r
+End Function
+
+' ================= SECIM VE FILTRE =================
+Sub ReadSelection()
+    Dim sm As Object, cnt As Long, i As Long, typ As Long, ob As Object, bd As Object, nm As String, b As Long
+    hasSel = False
+    On Error Resume Next
+    Set sm = doc.SelectionManager
+    cnt = sm.GetSelectedObjectCount2(-1)
+    For i = 1 To cnt
+        typ = sm.GetSelectedObjectType3(i, -1)
+        Set ob = Nothing: Set bd = Nothing
+        Set ob = sm.GetSelectedObject6(i, -1)
+        If typ = swSelSOLIDBODIES Then
+            Set bd = ob
+        ElseIf typ = swSelFACES Or typ = swSelEDGES Then
+            Set bd = ob.GetBody
+        End If
+        If Not bd Is Nothing Then
+            nm = bd.Name
+            For b = 0 To nB - 1
+                If bName(b) = nm Then bSel(b) = True: hasSel = True
+            Next
+        End If
+    Next
+End Sub
+
+Function NormTxt(ByVal s As String) As String
+    s = LCase(s)
+    s = Replace(s, " ", "")
+    s = Replace(s, ChrW(215), "x")
+    s = Replace(s, "*", "x")
+    s = Replace(s, ",", ".")
+    NormTxt = s
+End Function
+
+Function ProfMatch(b As Long) As Boolean
+    Dim toks As Variant, i As Long, tk As String, any1 As Boolean
+    ProfMatch = True
+    If OptTxt("PROFILE") = "" Then Exit Function
+    ProfMatch = False
+    toks = Split(OptTxt("PROFILE"), ";")
+    For i = 0 To UBound(toks)
+        tk = NormTxt(Trim(toks(i)))
+        If tk <> "" Then
+            any1 = True
+            If InStr(NormTxt(bSize(b)), tk) > 0 Or InStr(NormTxt(bProf(b)), tk) > 0 Then ProfMatch = True
+        End If
+    Next
+    If Not any1 Then ProfMatch = True
+End Function
+
+' ================= BIRLESIM PLANI =================
+Sub FindJoints()
+    Dim k As Long, q As Long, gap As Double, mb As Long, fb As Long, j As Object
+    Dim gapMax As Double, ok As Boolean, sb As Boolean
+    Set joints = New Collection
+    skipNotes = ""
+    gapMax = OptNum("GAPMAX") / 1000
+    For k = 0 To nFc - 1
+        If fcEnd(k) Then
+            mb = fcBody(k)
+            For q = 0 To nFc - 1
+                fb = fcBody(q)
+                If fb <> mb Then
+                    If VDot(fcN(k), fcN(q)) < -TOLA Then
+                        gap = VDot(VSub(fcP(k), fcP(q)), fcN(q))
+                        If gap > -0.00001 And gap <= gapMax + 0.00001 Then
+                            If Touches(k, q, gap) Then
+                                ' kapsam: seciliyse en az biri secili olmali; profil filtresi: biri eslesmeli
+                                ok = True
+                                If OptOn("MEMBERS") And (Not bMember(mb) Or Not bMember(fb)) Then ok = False
+                                If opt("SCOPE") = "sel" And Not (bSel(mb) Or bSel(fb)) Then ok = False
+                                If Not (ProfMatch(mb) Or ProfMatch(fb)) Then ok = False
+                                If ok Then
+                                    If fcEnd(q) Then
+                                        If k < q Then AddNote bName(mb) & " / " & bName(fb) & TR(": g{o}nye (u{c} uca) birle{s}im, atland{i}")
+                                    ElseIf fcRound(k) Then
+                                        AddNote bName(mb) & TR(": yuvarlak profil, desteklenmiyor")
+                                    Else
+                                        Set j = PlanJoint(k, q, gap)
+                                        joints.Add j
+                                    End If
+                                End If
+                            End If
+                        ElseIf gap < -0.00001 And gap > -0.05 Then
+                            sb = (Not OptOn("MEMBERS") Or (bMember(mb) And bMember(fb)))
+                            If sb And Not fcEnd(q) Then
+                                If Touches(k, q, gap) Then AddNote bName(mb) & TR(" ucu ") & bName(fb) & TR(" i{c}ine giriyor (") & Mm(-gap) & TR(" mm): profiller k{i}rp{i}lmam{i}{s} (Trim/Extend), atland{i}")
+                            End If
+                        End If
+                    End If
+                End If
+            Next
+        End If
+    Next
+End Sub
+
+Sub AddNote(ByVal s As String)
+    If InStr(skipNotes, s & vbCrLf) = 0 Then skipNotes = skipNotes & s & vbCrLf
+End Sub
+
+' Uc yuzu k, yuz q ile ust uste geliyor mu (duvar orta noktalari ya da kose noktalari q uzerinde)
+Function Touches(k As Long, q As Long, gap As Double) As Boolean
+    Dim walls As Variant, i As Long, w As Variant, c As Variant, lns As Variant, sh As Variant
+    Touches = False
+    sh = VMul(fcN(q), -gap)
+    walls = fcWalls(k)
+    If IsArray(walls) Then
+        For i = 0 To UBound(walls)
+            w = walls(i)
+            c = VAdd(VAdd(w(0), VMul(w(1), (w(3) + w(4)) / 2)), VMul(w(2), w(5) / 2))
+            If OnFace(fcObj(q), VAdd(c, sh)) Then Touches = True: Exit Function
+        Next
+    End If
+    lns = fcLines(k)
+    If IsArray(lns) Then
+        For i = 0 To UBound(lns)
+            c = VMul(VAdd(lns(i)(0), lns(i)(1)), 0.5)
+            If OnFace(fcObj(q), VAdd(c, sh)) Then Touches = True: Exit Function
+        Next
+    End If
+End Function
+
+' Bir birlesim icin tirnak ve yuva dikdortgenleri
+Function PlanJoint(k As Long, q As Long, gap As Double) As Object
+    Dim j As Object, walls As Variant, wi As Long, w As Variant, a As Variant, d As Variant, m As Variant
+    Dim t As Double, s0 As Double, s1 As Double, ls As Double, nT As Long, tw As Double, ti As Long, c As Double
+    Dim p1 As Variant, p2 As Variant, p3 As Variant, q1 As Variant, q2 As Variant, q3 As Variant
+    Dim clr As Double, mg As Double, sh As Variant, okT As Boolean, nWallUsed As Long, dropped As Long
+    Dim tabs As Collection, slots As Collection, ax As Variant, useWall As Boolean, wallUsed As Boolean
+    Dim tF As Double, tabLen As Double, slotDepth As Double, solid As Boolean, tMin As Double
+    Dim volT As Double, volS As Double, already As Long
+
+    Set j = CreateObject("Scripting.Dictionary")
+    Set tabs = New Collection
+    Set slots = New Collection
+    j("k") = k: j("q") = q
+    j("male") = bName(fcBody(k)): j("fem") = bName(fcBody(q))
+    j("gap") = gap
+    j("status") = ""
+    j("info") = ""
+    clr = OptNum("CLR") / 1000
+    If clr < 0.00005 Then clr = 0.00005
+    mg = OptNum("MARGIN") / 1000
+    sh = VMul(fcN(q), -gap)
+    ax = fcAxis(q)
+    walls = fcWalls(k)
+    nWallUsed = 0: dropped = 0: tMin = 1E+30
+    If IsArray(walls) Then
+        For wi = 0 To UBound(walls)
+            w = walls(wi)
+            a = w(0): d = w(1): m = w(2): s0 = w(3): s1 = w(4): t = w(5)
+            useWall = True
+            If IsArray(ax) Then
+                If opt("WALLS") = "along" And Abs(VDot(d, ax)) < 0.9 Then useWall = False
+                If opt("WALLS") = "across" And Abs(VDot(d, ax)) > 0.1 Then useWall = False
+            End If
+            If useWall Then
+                s0 = s0 + mg + clr: s1 = s1 - mg - clr
+                ls = s1 - s0
+                nT = CLng(OptNum("TABN"))
+                If nT < 1 Then nT = 1
+                tw = OptNum("TABW") / 1000
+                If tw <= 0 Then
+                    tw = 0.4 * ls / nT
+                    If tw > 0.025 Then tw = 0.025
+                End If
+                Do While nT > 0 And nT * tw > ls + 0.000001
+                    nT = nT - 1
+                Loop
+                Do While nT > 1 And ls / nT < tw + 2 * clr + mg
+                    nT = nT - 1
+                Loop
+                If tw < 0.001 Or nT < 1 Then
+                    dropped = dropped + 1
+                Else
+                    wallUsed = False
+                    For ti = 0 To nT - 1
+                        c = s0 + ls * (ti + 0.5) / nT
+                        p1 = VAdd(a, VMul(d, c - tw / 2))
+                        p2 = VAdd(a, VMul(d, c + tw / 2))
+                        p3 = VAdd(p2, VMul(m, t))
+                        ' yuva = tirnak + bosluk, disi duzlemde
+                        q1 = VAdd(VSub(VSub(p1, VMul(d, clr)), VMul(m, clr)), sh)
+                        q2 = VAdd(VSub(VAdd(p2, VMul(d, clr)), VMul(m, clr)), sh)
+                        q3 = VAdd(q2, VMul(m, t + 2 * clr))
+                        okT = OnFace(fcObj(q), VSub(VSub(q1, VMul(d, mg)), VMul(m, mg)))
+                        If okT Then okT = OnFace(fcObj(q), VSub(VAdd(q2, VMul(d, mg)), VMul(m, mg)))
+                        If okT Then okT = OnFace(fcObj(q), VAdd(VAdd(q3, VMul(d, mg)), VMul(m, mg)))
+                        If okT Then okT = OnFace(fcObj(q), VAdd(VSub(VAdd(q1, VMul(m, t + 2 * clr)), VMul(d, mg)), VMul(m, mg)))
+                        If okT Then
+                            ' kose paylari yuzde ama yuva yeri bos ya da tirnak zaten var: daha once acilmis
+                            If Not OnFace(fcObj(q), VMul(VAdd(q1, q3), 0.5)) Or Not OnFace(fcObj(k), VMul(VAdd(p1, p3), 0.5)) Then
+                                okT = False
+                                already = already + 1
+                                dropped = dropped - 1
+                            End If
+                        End If
+                        If okT Then
+                            tabs.Add Array(p1, p2, p3, t, tw)
+                            slots.Add Array(q1, q2, q3, t + 2 * clr, tw + 2 * clr)
+                            wallUsed = True
+                            If t < tMin Then tMin = t
+                        Else
+                            dropped = dropped + 1
+                        End If
+                    Next
+                    If wallUsed Then nWallUsed = nWallUsed + 1
+                End If
+            End If
+        Next
+    End If
+    Set j("tabs") = tabs
+    Set j("slots") = slots
+    j("walls") = nWallUsed
+    j("dropped") = dropped
+    If tabs.Count = 0 And already > 0 Then
+        j("status") = "done"
+        j("info") = TR("zaten {c}entikli")
+        Set PlanJoint = j
+        Exit Function
+    End If
+    If tabs.Count = 0 Then
+        j("status") = "nofit"
+        j("info") = TR("hi{c}bir t{i}rnak di{s}i y{u}z{u}n i{c}ine s{i}{g}mad{i} (profil di{s}iden geni{s} ya da kenara {c}ok yak{i}n)")
+        If opt("WALLS") = "along" Then j("info") = j("info") & TR("; duvar se{c}imi 'Di{s}i profil boyunca uzananlar': ayn{i} {o}l{c}{u}de profillerde bu duvarlar di{s}inin k{o}{s}e rady{u}s{u}ne d{u}{s}er, 'S{i}{g}an t{u}m duvarlar' ya da 'Di{s}i profile dik olanlar' se{c}")
+        Set PlanJoint = j
+        Exit Function
+    End If
+
+    ' Disinin et kalinligi: ilk yuvanin altindaki ters yonlu yuz
+    tF = FemWall(q, VMul(VAdd(slots(1)(0), slots(1)(2)), 0.5))
+    If tF <= 0 Then
+        j("status") = "nofit"
+        j("info") = TR("di{s}i profilin et kal{i}nl{i}{g}{i} bulunamad{i}")
+        Set PlanJoint = j
+        Exit Function
+    End If
+    solid = (tF * 1000 > MAXWALL_MM)
+    tabLen = OptNum("TABLEN") / 1000
+    If tabLen <= 0 Then
+        If solid Then tabLen = tMin Else tabLen = tF
+    End If
+    If solid Then
+        slotDepth = tabLen + clr
+        If slotDepth > tF Then slotDepth = tF
+        If tabLen > slotDepth Then tabLen = slotDepth - clr
+    ElseIf tabLen >= tF - 0.000001 Then
+        slotDepth = tF
+    Else
+        slotDepth = tabLen + clr
+    End If
+    j("tF") = tF
+    j("tabLen") = tabLen
+    j("slotDepth") = slotDepth
+    j("bossDepth") = gap + tabLen
+    volT = 0: volS = 0
+    For ti = 1 To tabs.Count
+        volT = volT + tabs(ti)(3) * tabs(ti)(4) * (gap + tabLen)
+        volS = volS + slots(ti)(3) * slots(ti)(4) * slotDepth
+    Next
+    j("volT") = volT
+    j("volS") = volS
+    j("testE") = VMul(VAdd(tabs(1)(0), tabs(1)(2)), 0.5)
+    j("testF") = VMul(VAdd(slots(1)(0), slots(1)(2)), 0.5)
+    j("tw") = tabs(1)(4)
+    j("tt") = tMin
+    Set PlanJoint = j
+End Function
+
+' Disi yuz q altinda, p noktasinin altindaki en yakin ters yonlu yuz: et kalinligi (m). Yoksa 0
+Function FemWall(q As Long, p As Variant) As Double
+    Dim r As Long, dd As Double, best As Double
+    best = 1E+30
+    For r = 0 To nFc - 1
+        If fcBody(r) = fcBody(q) And r <> q Then
+            If VDot(fcN(r), fcN(q)) < -TOLA Then
+                dd = VDot(VSub(fcP(q), fcP(r)), fcN(q))
+                If dd > 0.00001 And dd < best Then
+                    If OnFace(fcObj(r), VSub(p, VMul(fcN(q), dd))) Then best = dd
+                End If
+            End If
+        End If
+    Next
+    If best > 1E+29 Then FemWall = 0 Else FemWall = best
+End Function
+
+' ================= UYGULAMA =================
+Sub Execute()
+    Dim j As Object, key As String, fv As Object, n As Long, errTxt As String
+    On Error Resume Next
+    Set fv = doc.ActiveView
+    On Error GoTo Crash
+    For Each j In joints
+        n = n + 1
+        If j("status") = "" Then
+            key = n & " " & SafeName(j("male")) & " - " & SafeName(j("fem"))
+            DoJoint j, key
+        End If
+    Next
+    GoTo Restore
+Crash:
+    errTxt = Err.Number & ": " & Err.Description
+    LogErr "uygulama (" & key & ")", "MAKRO HATASI " & errTxt
+    Resume Restore
+Restore:
+    On Error Resume Next
+    If errTxt <> "" Then
+        For Each j In joints
+            If j("status") = "" Then
+                j("status") = "fail"
+                j("info") = TR("makro hatas{i}: ") & errTxt
+                Exit For
+            End If
+        Next
+    End If
+    doc.FeatureManager.EnableFeatureTree = True
+    If Not fv Is Nothing Then fv.EnableGraphicsUpdate = True
+    doc.ClearSelection2 True
+    doc.ForceRebuild3 False
+    doc.GraphicsRedraw2
+End Sub
+
+' Govde adlari ozellikten sonra degisir (son ozelligin adini alir): govde her seferinde
+' geometriden (yuz normali, duzlemi ve test noktasi) bulunur.
+Sub DoJoint(j As Object, key As String)
+    Dim fF As Object, fE As Object, skf As Object, cf As Object, bf As Object, bx As Object
+    Dim v0 As Double, c0 As Long, att As Long, q As Long, k As Long, ok As Boolean
+
+    k = j("k"): q = j("q")
+    ' 1) Yuva: disinin yuzunde kroki, sadece disi govdeyi kesen kesme
+    Set fF = FindFaceAny(fcN(q), fcP(q), j("testF"))
+    If fF Is Nothing Then
+        j("status") = "done"
+        j("info") = TR("yuva yeri bo{s} (zaten a{c}{i}lm{i}{s})")
+        Exit Sub
+    End If
+    v0 = BodyVol(fF.GetBody)
+    c0 = BodyCount()
+    Set skf = SketchRects(fF, fcN(q), j("slots"))
+    If skf Is Nothing Then LogErr key & " yuva krokisi", skWhy: Fail1 j, TR("yuva krokisi {c}izilemedi: ") & skWhy: Exit Sub
+    For att = 0 To 3
+        Set cf = Nothing
+        doc.ClearSelection2 True
+        skf.Select2 False, 0
+        If att < 2 Then SelBody FaceBody(fcN(q), fcP(q), j("testF")), 8
+        On Error Resume Next
+        Set cf = doc.FeatureManager.FeatureCut4(True, False, (att Mod 2 = 1), 0, 0, j("slotDepth"), 0, False, False, False, False, 0, 0, False, False, False, False, False, (att < 2), (att >= 2), False, False, False, 0, 0, False, False)
+        If Err.Number <> 0 Then LogErr key & " yuva deneme " & att, "FeatureCut4 Err " & Err.Number & ": " & Err.Description: Err.Clear
+        On Error GoTo 0
+        If cf Is Nothing Then
+            LogErr key & " yuva deneme " & att, "kesme olusmadi (FeatureCut4 = Nothing)"
+        Else
+            Set bx = FeatBody(cf)
+            ok = Not bx Is Nothing
+            If Not ok Then LogErr key & " yuva deneme " & att, "kesilen govde bulunamadi"
+            If ok Then
+                ok = BodyHasPlane(bx, fcN(q), fcP(q))
+                If Not ok Then LogErr key & " yuva deneme " & att, "yanlis govde kesildi"
+            End If
+            If ok Then
+                ok = (BodyCount() = c0) And VolChanged(v0, BodyVol(bx), -j("volS"))
+                If Not ok Then LogErr key & " yuva deneme " & att, "kontrol tutmadi: govde " & c0 & "->" & BodyCount() & ", hacim " & Format(v0 * 1E+9, "0") & "->" & Format(BodyVol(bx) * 1E+9, "0") & " mm3, beklenen -" & Format(j("volS") * 1E+9, "0")
+            End If
+            If ok Then Exit For
+            DelFeat cf, False
+            Set cf = Nothing
+        End If
+    Next
+    If cf Is Nothing Then
+        DelFeat skf, False
+        Fail1 j, TR("yuva kesilemedi")
+        Exit Sub
+    End If
+    On Error Resume Next
+    cf.Name = "Yuva " & key
+    skf.Name = "Yuva kroki " & key
+    On Error GoTo 0
+
+    ' 2) Tirnak: erkegin uc yuzunde kroki, disinin icine dogru ekstruzyon (sadece erkek govdeye)
+    Set fE = FindFaceAny(fcN(k), fcP(k), j("testE"))
+    If fE Is Nothing Then RollBack j, cf, TR("erkek u{c} y{u}z{u} bulunamad{i}"): Exit Sub
+    v0 = BodyVol(fE.GetBody)
+    c0 = BodyCount()
+    Set skf = SketchRects(fE, fcN(k), j("tabs"))
+    If skf Is Nothing Then LogErr key & " tirnak krokisi", skWhy: RollBack j, cf, TR("t{i}rnak krokisi {c}izilemedi: ") & skWhy: Exit Sub
+    For att = 0 To 3
+        Set bf = Nothing
+        doc.ClearSelection2 True
+        skf.Select2 False, 0
+        If att < 2 Then SelBody FaceBody(fcN(k), fcP(k), j("testE")), 8
+        On Error Resume Next
+        Set bf = doc.FeatureManager.FeatureExtrusion3(True, False, (att Mod 2 = 1), 0, 0, j("bossDepth"), 0, False, False, False, False, 0, 0, False, False, False, False, True, (att < 2), (att >= 2), 0, 0, False)
+        If Err.Number <> 0 Then LogErr key & " tirnak deneme " & att, "FeatureExtrusion3 Err " & Err.Number & ": " & Err.Description: Err.Clear
+        On Error GoTo 0
+        If bf Is Nothing Then
+            LogErr key & " tirnak deneme " & att, "ekstruzyon olusmadi (FeatureExtrusion3 = Nothing)"
+        Else
+            Set bx = FeatBody(bf)
+            ok = Not bx Is Nothing
+            If Not ok Then LogErr key & " tirnak deneme " & att, "eklenen govde bulunamadi"
+            If ok Then
+                ok = BodyHasPlane(bx, fcN(k), fcP(k))
+                If Not ok Then LogErr key & " tirnak deneme " & att, "yanlis govdeye eklendi"
+            End If
+            If ok Then
+                ok = (BodyCount() = c0) And VolChanged(v0, BodyVol(bx), j("volT"))
+                If Not ok Then LogErr key & " tirnak deneme " & att, "kontrol tutmadi: govde " & c0 & "->" & BodyCount() & ", hacim " & Format(v0 * 1E+9, "0") & "->" & Format(BodyVol(bx) * 1E+9, "0") & " mm3, beklenen +" & Format(j("volT") * 1E+9, "0")
+            End If
+            If ok Then Exit For
+            DelFeat bf, False
+            Set bf = Nothing
+        End If
+    Next
+    If bf Is Nothing Then
+        DelFeat skf, False
+        RollBack j, cf, TR("t{i}rnak {c}{i}kar{i}lamad{i}")
+        Exit Sub
+    End If
+    On Error Resume Next
+    bf.Name = "Tirnak " & key
+    skf.Name = "Tirnak kroki " & key
+    On Error GoTo 0
+    j("status") = "ok"
+End Sub
+
+Sub Fail1(j As Object, ByVal why As String)
+    j("status") = "fail"
+    j("info") = why
+End Sub
+
+' Tirnak olmadiysa yuvayi da geri al
+Sub RollBack(j As Object, cf As Object, ByVal why As String)
+    DelFeat cf, True
+    Fail1 j, why & TR(" (yuva geri al{i}nd{i})")
+End Sub
+
+' Hacim degisimi beklenenin en az yarisi kadar ve ayni yonde mi. Hacim okunamazsa basarisiz
+Function VolChanged(ByVal v0 As Double, ByVal v1 As Double, ByVal expect As Double) As Boolean
+    If v0 <= 0 Or v1 <= 0 Then
+        VolChanged = False
+    Else
+        VolChanged = ((v1 - v0) * Sgn(expect) >= 0.5 * Abs(expect))
+    End If
+End Function
+
+' Ozelligi sil; absorbed = krokisiyle birlikte
+Sub DelFeat(f As Object, absorbed As Boolean)
+    Dim nm As String
+    If f Is Nothing Then Exit Sub
+    On Error Resume Next
+    nm = f.Name
+    doc.ClearSelection2 True
+    f.Select2 False, 0
+    If absorbed Then doc.Extension.DeleteSelection2 2 Else doc.Extension.DeleteSelection2 0   ' 2 = swDelete_Absorbed (krokiyle)
+    If Err.Number <> 0 Then LogErr "silme " & nm, "Err " & Err.Number & ": " & Err.Description: Err.Clear
+    doc.ClearSelection2 True
+End Sub
+
+' Yuzde kroki acar, dikdortgenleri (3 kose: p1, p2, p3) cizer, krokiyi kapatir. Donus: kroki ozelligi
+Function SketchRects(fc As Object, nrm As Variant, ByVal rects As Object) As Object
+    Dim sk As Object, xf As Object, sm As Object, i As Long, r As Variant, a As Variant, b As Variant, c As Variant
+    Dim segs As Variant, drawn As Long, skf As Object, ok As Boolean, att As Long, why As String
+    Dim lastNm As String, lf As Object, nl As Long, cp As Variant
+    Set SketchRects = Nothing
+    skWhy = ""
+    lastNm = LastFeatName()
+    Set sm = doc.SketchManager
+    r = rects(1)
+    cp = VMul(VAdd(r(0), r(2)), 0.5)
+    ok = False
+    ' 3 yol: yuz secip yeni kroki / yeni krokiyi yeniden duzenle / yuzu koordinatla sec
+    For att = 1 To 3
+        Set sk = Nothing: Set xf = Nothing
+        doc.ClearSelection2 True
+        If att = 1 Then
+            If SelFace(fc) Then Set sk = OpenSk()
+        ElseIf att = 2 Then
+            Set skf = NewSketchFeat(lastNm)
+            If Not skf Is Nothing Then
+                doc.EditRebuild3
+                doc.ClearSelection2 True
+                On Error Resume Next
+                skf.Select2 False, 0
+                On Error GoTo 0
+                Set sk = OpenSk()
+            End If
+        Else
+            Set skf = NewSketchFeat(lastNm)
+            If Not skf Is Nothing Then DelFeat skf, False
+            doc.ClearSelection2 True
+            On Error Resume Next
+            doc.Extension.SelectByID2 "", "FACE", cp(0), cp(1), cp(2), False, 0, Nothing, 0
+            On Error GoTo 0
+            If doc.SelectionManager.GetSelectedObjectCount2(-1) >= 1 Then Set sk = OpenSk()
+        End If
+        If sk Is Nothing Then
+            why = "yol " & att & ": kroki acilmadi"
+        Else
+            why = PlaneCheck(sk, r(0), nrm, xf)
+            If why = "" Then ok = True: Exit For
+            why = "yol " & att & ": " & why
+            sm.InsertSketch True
+        End If
+        If skWhy <> "" Then skWhy = skWhy & "; "
+        skWhy = skWhy & why
+    Next
+    If Not ok Then
+        Set skf = NewSketchFeat(lastNm)
+        If Not skf Is Nothing Then DelFeat skf, False
+        Exit Function
+    End If
+    skWhy = ""
+    drawn = 0
+    sm.AddToDB = True
+    sm.DisplayWhenAdded = False
+    For i = 1 To rects.Count
+        r = rects(i)
+        a = ToSk(r(0), xf): b = ToSk(r(1), xf): c = ToSk(r(2), xf)
+        segs = Empty
+        On Error Resume Next
+        segs = sm.Create3PointCornerRectangle(a(0), a(1), 0#, b(0), b(1), 0#, c(0), c(1), 0#)
+        If Err.Number <> 0 Then LogErr "Create3PointCornerRectangle", "Err " & Err.Number & ": " & Err.Description: Err.Clear
+        On Error GoTo 0
+        If IsArray(segs) Then
+            drawn = drawn + 1
+        Else
+            ' yedek: 4 cizgi (d = a + c - b)
+            nl = 0
+            On Error Resume Next
+            Set lf = Nothing: Set lf = sm.CreateLine(a(0), a(1), 0#, b(0), b(1), 0#): If Not lf Is Nothing Then nl = nl + 1
+            Set lf = Nothing: Set lf = sm.CreateLine(b(0), b(1), 0#, c(0), c(1), 0#): If Not lf Is Nothing Then nl = nl + 1
+            Set lf = Nothing: Set lf = sm.CreateLine(c(0), c(1), 0#, a(0) + c(0) - b(0), a(1) + c(1) - b(1), 0#): If Not lf Is Nothing Then nl = nl + 1
+            Set lf = Nothing: Set lf = sm.CreateLine(a(0) + c(0) - b(0), a(1) + c(1) - b(1), 0#, a(0), a(1), 0#): If Not lf Is Nothing Then nl = nl + 1
+            On Error GoTo 0
+            If nl = 4 Then drawn = drawn + 1
+        End If
+    Next
+    sm.AddToDB = False
+    sm.DisplayWhenAdded = True
+    sm.InsertSketch True
+    Set skf = NewSketchFeat(lastNm)
+    If skf Is Nothing Then
+        skWhy = "kroki ozelligi bulunamadi (son ozellik: " & LastFeatName() & ")"
+        Exit Function
+    End If
+    If drawn < rects.Count Then
+        skWhy = "dikdortgen cizilemedi (" & drawn & "/" & rects.Count & ")"
+        DelFeat skf, False
+        Exit Function
+    End If
+    Set SketchRects = skf
+End Function
+
+' Secili ogede kroki ac; acilan kroki (yoksa Nothing)
+Function OpenSk() As Object
+    Set OpenSk = Nothing
+    On Error Resume Next
+    doc.SketchManager.InsertSketch True
+    If Err.Number <> 0 Then LogErr "InsertSketch", "Err " & Err.Number & ": " & Err.Description: Err.Clear
+    Set OpenSk = doc.SketchManager.ActiveSketch
+    If Err.Number <> 0 Then LogErr "ActiveSketch", "Err " & Err.Number & ": " & Err.Description: Err.Clear
+End Function
+
+' Bu makronun actigi yeni kroki ozelligi (son ozellik, adi farkli ve tipi kroki)
+Function NewSketchFeat(ByVal lastNm As String) As Object
+    Dim f As Object
+    Set NewSketchFeat = Nothing
+    On Error Resume Next
+    Set f = doc.FeatureByPositionReverse(0)
+    If f Is Nothing Then Exit Function
+    If f.Name = lastNm Then Exit Function
+    If f.GetTypeName2 <> "ProfileFeature" Then Exit Function
+    Set NewSketchFeat = f
+End Function
+
+' Kroki duzlemi yuzle ayni mi: duzlemdeki nokta z=0, normal yonunde 1 mm z=+-1 mm. Bossa uygun.
+' SW bazi surumlerde ModelToSketchTransform'u ters yonde veriyor: once kendisi, tutmazsa tersi denenir.
+Function PlaneCheck(sk As Object, p As Variant, nrm As Variant, xf As Object) As String
+    Dim x0 As Object, xi As Object, w1 As String, w2 As String
+    PlaneCheck = ""
+    Set xf = Nothing
+    On Error Resume Next
+    Set x0 = sk.ModelToSketchTransform
+    On Error GoTo 0
+    If x0 Is Nothing Then PlaneCheck = "ModelToSketchTransform yok": Exit Function
+    w1 = XfCheck(x0, p, nrm)
+    If w1 = "" Then Set xf = x0: Exit Function
+    On Error Resume Next
+    Set xi = x0.Inverse
+    On Error GoTo 0
+    If xi Is Nothing Then
+        w2 = "Inverse yok"
+    Else
+        w2 = XfCheck(xi, p, nrm)
+        If w2 = "" Then Set xf = xi: Exit Function
+    End If
+    PlaneCheck = "kroki duzlemi farkli (" & w1 & "; ters: " & w2 & "; kroki: " & LastFeatName() & ")"
+End Function
+
+Function XfCheck(xf As Object, p As Variant, nrm As Variant) As String
+    Dim z0 As Variant, z1 As Variant, dz As Double
+    XfCheck = ""
+    z0 = ToSk(p, xf)
+    z1 = ToSk(VAdd(p, VMul(nrm, 0.001)), xf)
+    dz = Abs(Abs(z1(2) - z0(2)) - 0.001)
+    If Abs(z0(2)) > 0.0002 Or dz > 0.00005 Then XfCheck = "z0=" & Format(z0(2) * 1000, "0.000") & " mm, dz=" & Format(dz * 1000, "0.000") & " mm"
+End Function
+
+Function LastFeatName() As String
+    Dim f As Object
+    LastFeatName = ""
+    On Error Resume Next
+    Set f = doc.FeatureByPositionReverse(0)
+    If Not f Is Nothing Then LastFeatName = f.Name
+End Function
+
+' Model noktasi -> kroki koordinati
+Function ToSk(p As Variant, xf As Object) As Variant
+    Dim da(2) As Double, vv As Variant, mp As Object
+    da(0) = p(0): da(1) = p(1): da(2) = p(2)
+    vv = da
+    Set mp = mu.CreatePoint(vv)
+    Set mp = mp.MultiplyTransform(xf)
+    ToSk = mp.ArrayData
+End Function
+
+Function SelFace(fc As Object) As Boolean
+    Dim sd As Object, ok As Boolean, arr(0) As Object, n As Long
+    SelFace = False
+    Set sd = doc.SelectionManager.CreateSelectData
+    sd.Mark = 0
+    On Error Resume Next
+    ok = fc.Select4(False, sd)
+    If Err.Number <> 0 Or Not ok Then
+        LogErr "Select4", "yuz secilemedi (Err " & Err.Number & ": " & Err.Description & "), MultiSelect2 deneniyor"
+        Err.Clear
+        Set arr(0) = fc
+        n = doc.Extension.MultiSelect2(arr, False, sd)
+        ok = (n >= 1)
+    End If
+    On Error GoTo 0
+    SelFace = ok And (doc.SelectionManager.GetSelectedObjectCount2(-1) >= 1)
+End Function
+
+Sub SelBody(bd As Object, ByVal mk As Long)
+    Dim sd As Object
+    If bd Is Nothing Then Exit Sub
+    On Error Resume Next
+    Set sd = doc.SelectionManager.CreateSelectData
+    sd.Mark = mk
+    bd.Select2 True, sd
+End Sub
+
+' Tum govdelerde: normali ve duzlemi ayni, test noktasini iceren yuz
+Function FindFaceAny(nrm As Variant, pp As Variant, tp As Variant) As Object
+    Dim bodies As Variant, i As Long, f As Object
+    Set FindFaceAny = Nothing
+    On Error Resume Next
+    bodies = doc.GetBodies2(swSolidBody, False)
+    If Not IsArray(bodies) Then Exit Function
+    For i = 0 To UBound(bodies)
+        Set f = FindFace(bodies(i), nrm, pp, tp)
+        If Not f Is Nothing Then
+            Set FindFaceAny = f
+            Exit Function
+        End If
+    Next
+End Function
+
+Function FaceBody(nrm As Variant, pp As Variant, tp As Variant) As Object
+    Dim f As Object
+    Set FaceBody = Nothing
+    Set f = FindFaceAny(nrm, pp, tp)
+    If f Is Nothing Then Exit Function
+    On Error Resume Next
+    Set FaceBody = f.GetBody
+End Function
+
+' Ozelligin olusturdugu yuzlerin govdesi (ozellikten sonraki hali)
+Function FeatBody(f As Object) As Object
+    Dim faces As Variant
+    Set FeatBody = Nothing
+    On Error Resume Next
+    faces = f.GetFaces
+    If IsArray(faces) Then Set FeatBody = faces(0).GetBody
+End Function
+
+' Govdede bu normal ve duzlemde bir yuz var mi (dogru govde mi)
+Function BodyHasPlane(bd As Object, nrm As Variant, pp As Variant) As Boolean
+    Dim faces As Variant, i As Long, sf As Object, pl As Variant, isPl As Boolean
+    BodyHasPlane = False
+    On Error Resume Next
+    faces = bd.GetFaces
+    If Not IsArray(faces) Then Exit Function
+    For i = 0 To UBound(faces)
+        Set sf = Nothing
+        Set sf = faces(i).GetSurface
+        isPl = False
+        If Not sf Is Nothing Then isPl = sf.IsPlane
+        If isPl Then
+            If VDot(VUnit(ToV(faces(i).Normal)), nrm) > TOLA Then
+                pl = sf.PlaneParams
+                If Abs(VDot(VSub(V3(CDbl(pl(3)), CDbl(pl(4)), CDbl(pl(5))), pp), nrm)) < 0.00001 Then
+                    BodyHasPlane = True
+                    Exit Function
+                End If
+            End If
+        End If
+    Next
+End Function
+
+Function BodyCount() As Long
+    Dim bodies As Variant
+    BodyCount = 0
+    On Error Resume Next
+    bodies = doc.GetBodies2(swSolidBody, False)
+    If IsArray(bodies) Then BodyCount = UBound(bodies) + 1
+End Function
+
+Function BodyVol(bd As Object) As Double
+    Dim mp As Variant
+    BodyVol = 0
+    If bd Is Nothing Then Exit Function
+    On Error Resume Next
+    mp = bd.GetMassProperties(1#)
+    If IsArray(mp) Then BodyVol = mp(3)
+End Function
+
+' Govdede normal ve duzlemi ayni, test noktasini iceren duzlemsel yuz
+Function FindFace(ByVal bd As Object, nrm As Variant, pp As Variant, tp As Variant) As Object
+    Dim faces As Variant, i As Long, sf As Object, pl As Variant, n2 As Variant, isPl As Boolean
+    Set FindFace = Nothing
+    On Error Resume Next
+    faces = bd.GetFaces
+    If Not IsArray(faces) Then Exit Function
+    For i = 0 To UBound(faces)
+        Set sf = Nothing
+        Set sf = faces(i).GetSurface
+        isPl = False
+        If Not sf Is Nothing Then isPl = sf.IsPlane
+        If isPl Then
+            n2 = VUnit(ToV(faces(i).Normal))
+            If VDot(n2, nrm) > TOLA Then
+                pl = sf.PlaneParams
+                If Abs(VDot(VSub(V3(CDbl(pl(3)), CDbl(pl(4)), CDbl(pl(5))), pp), nrm)) < 0.00001 Then
+                    If OnFace(faces(i), tp) Then
+                        Set FindFace = faces(i)
+                        Exit Function
+                    End If
+                End If
+            End If
+        End If
+    Next
+End Function
+
+Function SafeName(ByVal s As String) As String
+    Dim ch As Variant
+    For Each ch In Array("/", "\", ":", "*", "?", """", "<", ">", "|", "@")
+        s = Replace(s, ch, "_")
+    Next
+    SafeName = s
+End Function
+
+' Nokta yuzun ustunde mi (yuzun en yakin noktasi kendisi)
+Function OnFace(ByVal fc As Object, p As Variant) As Boolean
+    Dim r As Variant
+    OnFace = False
+    If fc Is Nothing Then Exit Function
+    On Error Resume Next
+    r = fc.GetClosestPointOn(p(0), p(1), p(2))
+    If Err.Number <> 0 Then Exit Function
+    On Error GoTo 0
+    If Not IsArray(r) Then Exit Function
+    OnFace = (Sqr((r(0) - p(0)) ^ 2 + (r(1) - p(1)) ^ 2 + (r(2) - p(2)) ^ 2) < TOLP)
+End Function
+
+' ================= RAPOR =================
+Function PlanText() As String
+    Dim j As Object, s As String, n As Long, b As Long, st As String
+    s = TR("B{I}RLE{S}{I}MLER (erkek = t{i}rnakl{i} u{c}, di{s}i = yuval{i} y{u}z)") & vbCrLf
+    If joints Is Nothing Then Set joints = New Collection
+    For Each j In joints
+        n = n + 1
+        Select Case j("status")
+            Case "ok": st = "TAMAM"
+            Case "done": st = TR("ATLANDI (zaten var)")
+            Case "fail": st = "HATA: " & j("info")
+            Case "nofit": st = TR("ATLANDI: ") & j("info")
+            Case Else
+                If OptOn("DRYRUN") Then st = TR("plan (deneme)") Else st = TR("yap{i}lmad{i}")
+        End Select
+        s = s & n & ") " & j("male") & " [" & SizeOf(j("male")) & "]  ->  " & j("fem") & " [" & SizeOf(j("fem")) & "]" & vbCrLf
+        If j("status") <> "nofit" And j("tabs").Count > 0 Then
+            s = s & "     " & j("tabs").Count & TR(" t{i}rnak, ") & j("walls") & TR(" duvarda; geni{s}lik ") & Mm(j("tw")) & TR(" mm, kal{i}nl{i}k ") & Mm(j("tt")) & _
+                TR(" mm, boy ") & Mm(j("tabLen")) & TR(" mm; yuva derinli{g}i ") & Mm(j("slotDepth")) & TR(" mm (di{s}i et ") & Mm(j("tF")) & " mm)"
+            If j("gap") > 0.00001 Then s = s & TR("; kaynak aral{i}{g}{i} ") & Mm(j("gap")) & " mm"
+            If j("dropped") > 0 Then s = s & "; " & j("dropped") & TR(" t{i}rnak s{i}{g}mad{i}")
+            s = s & vbCrLf
+        End If
+        s = s & "     " & st & vbCrLf
+    Next
+    If n = 0 Then s = s & TR("  (yok)") & vbCrLf
+    If skipNotes <> "" Then s = s & vbCrLf & TR("ATLANANLAR") & vbCrLf & skipNotes
+    s = s & vbCrLf & TR("G{O}VDELER") & vbCrLf
+    For b = 0 To nB - 1
+        s = s & "  " & bName(b) & "  " & bSize(b)
+        If bProf(b) <> "" Then s = s & "  (" & bProf(b) & ")"
+        If Not bMember(b) Then s = s & TR("  [yap{i}sal eleman de{g}il]")
+        s = s & vbCrLf
+    Next
+    If OptOn("MEMBERS") Then
+        Dim anyM As Boolean
+        For b = 0 To nB - 1
+            If bMember(b) Then anyM = True
+        Next
+        If Not anyM Then s = s & vbCrLf & TR("Not: par{c}ada yap{i}sal eleman bulunamad{i}. ""Sadece yap{i}sal elemanlar"" se{c}ene{g}ini kapat{i}p tekrar dene.") & vbCrLf
+    End If
+    PlanText = s
+End Function
+
+Function SizeOf(ByVal nm As String) As String
+    Dim b As Long
+    SizeOf = ""
+    For b = 0 To nB - 1
+        If bName(b) = nm Then SizeOf = bSize(b)
+    Next
+End Function
+
+Function WriteOut() As String
+    Dim folder As String, txt As String
+    WriteOut = ""
+    If Not OptOn("REPORT") And errLog = "" Then Exit Function
+    folder = ""
+    On Error Resume Next
+    If doc.GetPathName <> "" Then folder = fso.GetParentFolderName(doc.GetPathName)
+    On Error GoTo 0
+    If folder = "" Then folder = TempPath("")
+    txt = MACRO_TITLE & " - " & doc.GetTitle & " - " & Format(Now, "yyyy-mm-dd hh:nn") & " - SolidWorks " & swApp.RevisionNumber & vbCrLf
+    txt = txt & TR("Ayarlar: t{i}rnak geni{s}li{g}i ") & opt("TABW") & TR(" mm (0 = otomatik), adet/duvar ") & opt("TABN") & _
+          TR(", t{i}rnak boyu ") & opt("TABLEN") & TR(" mm (0 = di{s}inin et kal{i}nl{i}{g}{i}), yuva bo{s}lu{g}u ") & opt("CLR") & _
+          TR(" mm, kenar pay{i} ") & opt("MARGIN") & TR(" mm, duvarlar ") & opt("WALLS") & TR(", profil filtresi '") & opt("PROFILE") & "'" & vbCrLf
+    If OptOn("DRYRUN") Then txt = txt & TR("DENEME MODU: par{c}a de{g}i{s}tirilmedi.") & vbCrLf
+    txt = txt & vbCrLf & PlanText()
+    If errLog <> "" Then txt = txt & vbCrLf & TR("HATA G{U}NL{U}{G}{U}") & vbCrLf & errLog
+    WriteOut = WriteReport(folder, "KaynakCentik_rapor.txt", txt)
+End Function
+
+' ================= VEKTOR =================
+Function V3(ByVal x As Double, ByVal y As Double, ByVal z As Double) As Variant
+    Dim a(2) As Double
+    a(0) = x: a(1) = y: a(2) = z
+    V3 = a
+End Function
+
+Function ToV(v As Variant) As Variant
+    ToV = V3(CDbl(v(0)), CDbl(v(1)), CDbl(v(2)))
+End Function
+
+Function VAdd(a As Variant, b As Variant) As Variant
+    VAdd = V3(a(0) + b(0), a(1) + b(1), a(2) + b(2))
+End Function
+
+Function VSub(a As Variant, b As Variant) As Variant
+    VSub = V3(a(0) - b(0), a(1) - b(1), a(2) - b(2))
+End Function
+
+Function VMul(a As Variant, ByVal f As Double) As Variant
+    VMul = V3(a(0) * f, a(1) * f, a(2) * f)
+End Function
+
+Function VDot(a As Variant, b As Variant) As Double
+    VDot = a(0) * b(0) + a(1) * b(1) + a(2) * b(2)
+End Function
+
+Function VCross(a As Variant, b As Variant) As Variant
+    VCross = V3(a(1) * b(2) - a(2) * b(1), a(2) * b(0) - a(0) * b(2), a(0) * b(1) - a(1) * b(0))
+End Function
+
+Function VLen(a As Variant) As Double
+    VLen = Sqr(VDot(a, a))
+End Function
+
+Function VUnit(a As Variant) As Variant
+    Dim L As Double
+    L = VLen(a)
+    If L < 1E-12 Then VUnit = V3(0, 0, 0) Else VUnit = VMul(a, 1 / L)
+End Function
+
+
+' ================= ORTAK: AYARLAR =================
+Sub LoadOpt()
+    Dim k As Variant, v As String
+    Set opt = CreateObject("Scripting.Dictionary")
+    opt.CompareMode = 1
+    For Each k In defs.Keys
+        v = GetSetting(REG_APP, REG_SEC, CStr(k), Chr(1))
+        If v = Chr(1) Then v = defs(k) Else v = DecTxt(v)
+        opt(CStr(k)) = v
+    Next
+End Sub
+
+Sub SaveSettings()
+    Dim k As Variant
+    For Each k In defs.Keys
+        SaveSetting REG_APP, REG_SEC, CStr(k), EncTxt(opt(CStr(k)))
+    Next
+End Sub
+
+Function OptOn(key As String) As Boolean
+    OptOn = (opt(key) = "1")
+End Function
+
+Function OptTxt(key As String) As String
+    OptTxt = Trim(opt(key))
+End Function
+
+' Bos birakilan ad yerine fabrika degeri
+Function OptName(key As String) As String
+    OptName = Trim(opt(key))
+    If OptName = "" Then OptName = defs(key)
+End Function
+
+' Sayi ayari (virgul de kabul edilir); bossa fabrika degeri
+Function OptNum(key As String) As Double
+    Dim t As String
+    t = Replace(Trim(opt(key)), ",", ".")
+    If t = "" Then t = Replace(defs(key), ",", ".")
+    OptNum = Val(t)
+End Function
+
+' Kayit defterine Turkce harfleri bozmadan yazmak icin: g -> &#287;
+Function EncTxt(ByVal s As String) As String
+    Dim i As Long, c As String, n As Long, r As String
+    For i = 1 To Len(s)
+        c = Mid(s, i, 1)
+        n = AscW(c) And &HFFFF&
+        If n > 126 Or c = "&" Then r = r & "&#" & n & ";" Else r = r & c
+    Next
+    EncTxt = r
+End Function
+
+Function DecTxt(ByVal s As String) As String
+    Dim p As Long, q As Long, r As String, num As String
+    p = InStr(s, "&#")
+    Do While p > 0
+        q = InStr(p, s, ";")
+        If q = 0 Then Exit Do
+        num = Mid(s, p + 2, q - p - 2)
+        If num <> "" And num Like String(Len(num), "#") And Len(num) <= 5 Then
+            r = r & Left(s, p - 1) & ChrW(CLng(num))
+            s = Mid(s, q + 1)
+        Else
+            r = r & Left(s, p + 1)
+            s = Mid(s, p + 2)
+        End If
+        p = InStr(s, "&#")
+    Loop
+    DecTxt = r & s
+End Function
+
+' Turkce harf kodlari: {g}=g yumusak, {i}=noktasiz i, {I}=noktali I, {s}=s cedilla, {c}, {o}, {u}
+' (makro dosyasi duz ASCII kalsin diye)
+Function TR(ByVal s As String) As String
+    s = Replace(s, "{g}", ChrW(287)): s = Replace(s, "{G}", ChrW(286))
+    s = Replace(s, "{i}", ChrW(305)): s = Replace(s, "{I}", ChrW(304))
+    s = Replace(s, "{s}", ChrW(351)): s = Replace(s, "{S}", ChrW(350))
+    s = Replace(s, "{c}", ChrW(231)): s = Replace(s, "{C}", ChrW(199))
+    s = Replace(s, "{o}", ChrW(246)): s = Replace(s, "{O}", ChrW(214))
+    s = Replace(s, "{u}", ChrW(252)): s = Replace(s, "{U}", ChrW(220))
+    s = Replace(s, "{>}", ChrW(8594))
+    TR = s
+End Function
+
+' ================= ORTAK: AYAR PENCERESI (PowerShell / Windows Forms) =================
+' Baslik, yardimci fonksiyonlar, form, alt bar ve sekme olusturucu
+Sub PsHead(s As String, res As String, subtitle As String)
+    Dim k As Variant
+    AddLn s, "$ErrorActionPreference = 'Stop'"
+    AddRaw s, "$out = " & PsQ(res)
+    AddRaw s, "$T = " & PsQ(MACRO_TITLE)
+    AddLn s, "trap { [IO.File]::WriteAllText($out, ('ERR=' + $_.Exception.Message + ' (satir ' + $_.InvocationInfo.ScriptLineNumber + ')'), [Text.Encoding]::Unicode); exit 1 }"
+    AddLn s, "Add-Type -AssemblyName System.Windows.Forms"
+    AddLn s, "Add-Type -AssemblyName System.Drawing"
+    AddLn s, "[System.Windows.Forms.Application]::EnableVisualStyles()"
+    AddLn s, "$S = @{}; $D = @{}; $C = @{}; $R = @{}"
+    For Each k In defs.Keys
+        AddRaw s, "$S['" & k & "'] = " & PsQ(opt(CStr(k)))
+        AddRaw s, "$D['" & k & "'] = " & PsQ(defs(k))
+    Next
+    AddLn s, "$blue = [System.Drawing.Color]::FromArgb(31, 78, 121)"
+    AddLn s, "$gray = [System.Drawing.Color]::FromArgb(100, 100, 100)"
+    AddLn s, "$light = [System.Drawing.Color]::FromArgb(242, 245, 249)"
+    AddLn s, "$fN = New-Object System.Drawing.Font('Segoe UI', 9.5)"
+    AddLn s, "$fB = New-Object System.Drawing.Font('Segoe UI Semibold', 9.5)"
+    AddLn s, "$fD = New-Object System.Drawing.Font('Segoe UI', 8.75)"
+    AddLn s, "$fH = New-Object System.Drawing.Font('Segoe UI Semibold', 11)"
+    AddLn s, "function Pad($l, $t, $r, $b) { New-Object System.Windows.Forms.Padding($l, $t, $r, $b) }"
+    AddLn s, "function Sec($fl, $t) { $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.ForeColor = $blue; $l.Font = $fH; $l.Margin = (Pad 0 12 0 4); $fl.Controls.Add($l) }"
+    AddLn s, "function Desc($fl, $t) { $l = New-Object System.Windows.Forms.Label; $l.Text = ($t -replace '\|', [Environment]::NewLine); $l.AutoSize = $true; $l.MaximumSize = New-Object System.Drawing.Size(700, 0); $l.ForeColor = $gray; $l.Font = $fD; $l.Margin = (Pad 22 0 0 8); $fl.Controls.Add($l) }"
+    AddLn s, "function Chk($fl, $k, $t, $d) { $cb = New-Object System.Windows.Forms.CheckBox; $cb.Text = $t; $cb.AutoSize = $true; $cb.Font = $fB; $cb.Checked = ($S[$k] -eq '1'); $cb.Margin = (Pad 0 4 0 0); $fl.Controls.Add($cb); $C[$k] = $cb; if ($d) { Desc $fl $d } }"
+    AddLn s, "function Txt($fl, $k, $t, $d, $mode, $w) { if (-not $w) { $w = 590 }; $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.Font = $fB; $l.Margin = (Pad 0 6 0 2); $fl.Controls.Add($l); $row = New-Object System.Windows.Forms.FlowLayoutPanel; $row.AutoSize = $true; $row.WrapContents = $false; $row.Margin = (Pad 0 0 0 2); $tb = New-Object System.Windows.Forms.TextBox; $tb.Text = $S[$k]; $tb.Width = $w; $tb.Margin = (Pad 2 2 6 2); $row.Controls.Add($tb); if ($mode) { $b = New-Object System.Windows.Forms.Button; $b.Text = 'G{o}zat...'; $b.Width = 92; $b.Height = 26; $b.Tag = @{ tb = $tb; mode = $mode }; $b.Add_Click({ Browse $this.Tag.tb $this.Tag.mode }); $row.Controls.Add($b) }; $fl.Controls.Add($row); $C[$k] = $tb; if ($d) { Desc $fl $d } }"
+    AddLn s, "function Radio($fl, $k, $t, $opts, $d) { $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.Font = $fB; $l.Margin = (Pad 0 8 0 2); $fl.Controls.Add($l); $row = New-Object System.Windows.Forms.FlowLayoutPanel; $row.AutoSize = $true; $row.WrapContents = $false; $R[$k] = @(); foreach ($o in $opts) { $rb = New-Object System.Windows.Forms.RadioButton; $rb.Text = $o[1]; $rb.Tag = $o[0]; $rb.AutoSize = $true; $rb.Margin = (Pad 6 2 18 0); $rb.Checked = ($S[$k] -eq $o[0]); $row.Controls.Add($rb); $R[$k] += $rb }; if (-not ($R[$k] | Where-Object { $_.Checked })) { $R[$k][0].Checked = $true }; $fl.Controls.Add($row); if ($d) { Desc $fl $d } }"
+    AddLn s, "function Browse($tb, $mode) { if ($mode -eq 'folder') { $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Klas{o}r se{c}'; if ($tb.Text -and (Test-Path -LiteralPath $tb.Text)) { $d.SelectedPath = $tb.Text }; if ($d.ShowDialog($f) -eq 'OK') { $tb.Text = $d.SelectedPath } } else { $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = $mode; $p = $tb.Text.Trim([char]34); if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { $d.InitialDirectory = (Split-Path -Parent $p) } elseif ($C.ContainsKey('FOLDER') -and $C['FOLDER'].Text -and (Test-Path -LiteralPath $C['FOLDER'].Text)) { $d.InitialDirectory = $C['FOLDER'].Text }; if ($d.ShowDialog($f) -eq 'OK') { $tb.Text = $d.FileName } } }"
+    AddLn s, "function GetVal($k) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { if ($rb.Checked) { return [string]$rb.Tag } }; return '' }; $cb = $C[$k]; if ($null -eq $cb) { return [string]$S[$k] }; if ($cb -is [System.Windows.Forms.CheckBox]) { return [string][int]$cb.Checked }; return $cb.Text.Trim().Trim([char]34) }"
+    AddLn s, "function SetVal($k, $v) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { $rb.Checked = ([string]$rb.Tag -eq $v) }; return }; $cb = $C[$k]; if ($null -eq $cb) { return }; if ($cb -is [System.Windows.Forms.CheckBox]) { $cb.Checked = ($v -eq '1') } else { $cb.Text = $v } }"
+    AddLn s, "function En($k, $on) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { $rb.Enabled = $on }; return }; $cb = $C[$k]; if ($null -eq $cb) { return }; if ($cb -is [System.Windows.Forms.TextBox]) { $cb.Parent.Enabled = $on } else { $cb.Enabled = $on } }"
+    AddLn s, "function Num($k) { $t = (GetVal $k) -replace ',', '.'; $n = 0.0; if ([double]::TryParse($t, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return $n }; return $null }"
+    AddLn s, "function Warn($m) { [void][System.Windows.Forms.MessageBox]::Show($f, $m, $T, 'OK', 'Warning') }"
+    AddLn s, "function Done { $l = @('OK=1'); foreach ($k in @($S.Keys)) { $l += ($k + '=' + (GetVal $k)) }; [IO.File]::WriteAllText($out, ($l -join [Environment]::NewLine), [Text.Encoding]::Unicode); $f.Close() }"
+
+    ' --- Form, baslik, alt bar ---
+    AddLn s, "$f = New-Object System.Windows.Forms.Form"
+    AddLn s, "$f.Text = $T + ' - Ayarlar'"
+    AddLn s, "$f.ClientSize = New-Object System.Drawing.Size(800, 640)"
+    AddLn s, "$f.MinimumSize = New-Object System.Drawing.Size(720, 520)"
+    AddLn s, "$f.StartPosition = 'CenterScreen'"
+    AddLn s, "$f.TopMost = $true"
+    AddLn s, "$f.BackColor = [System.Drawing.Color]::White"
+    AddLn s, "$f.Font = $fN"
+    AddLn s, "$hd = New-Object System.Windows.Forms.Panel; $hd.Dock = 'Top'; $hd.Height = 74; $hd.BackColor = $blue"
+    AddLn s, "$h1 = New-Object System.Windows.Forms.Label; $h1.Text = $T; $h1.ForeColor = [System.Drawing.Color]::White; $h1.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 16); $h1.AutoSize = $true; $h1.Location = New-Object System.Drawing.Point(18, 8); $hd.Controls.Add($h1)"
+    AddLn s, "$h2 = New-Object System.Windows.Forms.Label; $h2.Text = " & PsQ(subtitle) & "; $h2.ForeColor = [System.Drawing.Color]::FromArgb(214, 228, 242); $h2.AutoSize = $true; $h2.Location = New-Object System.Drawing.Point(21, 46); $hd.Controls.Add($h2)"
+    AddLn s, "$ft = New-Object System.Windows.Forms.Panel; $ft.Size = New-Object System.Drawing.Size($f.ClientSize.Width, 60); $ft.Dock = 'Bottom'; $ft.BackColor = $light"
+    AddLn s, "$bDef = New-Object System.Windows.Forms.Button; $bDef.Text = 'Varsay{i}lanlar'; $bDef.Size = New-Object System.Drawing.Size(130, 34); $bDef.Location = New-Object System.Drawing.Point(16, 13); $ft.Controls.Add($bDef)"
+    AddLn s, "$bNo = New-Object System.Windows.Forms.Button; $bNo.Text = '{I}ptal'; $bNo.Size = New-Object System.Drawing.Size(110, 34); $bNo.Location = New-Object System.Drawing.Point(($f.ClientSize.Width - 256), 13); $bNo.Anchor = 'Top, Right'; $ft.Controls.Add($bNo)"
+    AddLn s, "$bOk = New-Object System.Windows.Forms.Button; $bOk.Text = 'Ba{s}lat'; $bOk.Size = New-Object System.Drawing.Size(126, 34); $bOk.Location = New-Object System.Drawing.Point(($f.ClientSize.Width - 142), 13); $bOk.Anchor = 'Top, Right'; $bOk.FlatStyle = 'Flat'; $bOk.FlatAppearance.BorderSize = 0; $bOk.BackColor = $blue; $bOk.ForeColor = [System.Drawing.Color]::White; $bOk.Font = $fB; $ft.Controls.Add($bOk)"
+    AddLn s, "$tabs = New-Object System.Windows.Forms.TabControl; $tabs.Dock = 'Fill'; $tabs.Padding = New-Object System.Drawing.Point(14, 6)"
+    AddLn s, "$f.Controls.Add($tabs); $f.Controls.Add($hd); $f.Controls.Add($ft); $tabs.BringToFront()"
+    AddLn s, "function NewTab($title) { $tp = New-Object System.Windows.Forms.TabPage; $tp.Text = $title; $tp.BackColor = [System.Drawing.Color]::White; $fl = New-Object System.Windows.Forms.FlowLayoutPanel; $fl.Dock = 'Fill'; $fl.FlowDirection = 'TopDown'; $fl.WrapContents = $false; $fl.AutoScroll = $true; $fl.Padding = (Pad 18 8 18 12); $tp.Controls.Add($fl); [void]$tabs.TabPages.Add($tp); return $fl }"
+End Sub
+
+' Varsayilanlar dugmesi, iptal, pencereyi gosterme. $KEEP = korunacak ayarlar, Sync = macroda tanimli
+Sub PsTail(s As String)
+    AddLn s, "Sync"
+    AddLn s, "$bDef.Add_Click({ if ([System.Windows.Forms.MessageBox]::Show($f, 'T{u}m ayarlar varsay{i}lana d{o}ns{u}n m{u}? Klas{o}r ve dosya yollar{i} korunur.', $T, 'YesNo', 'Question') -eq 'Yes') { foreach ($k in @($D.Keys)) { if ($KEEP -notcontains $k) { SetVal $k $D[$k] } }; Sync } })"
+    AddLn s, "$bNo.Add_Click({ $f.Close() })"
+    AddLn s, "$f.AcceptButton = $bOk"
+    AddLn s, "$f.CancelButton = $bNo"
+    AddLn s, "[void]$f.ShowDialog()"
+    AddLn s, "if (-not (Test-Path -LiteralPath $out)) { [IO.File]::WriteAllText($out, 'OK=0', [Text.Encoding]::Unicode) }"
+End Sub
+
+' Betigi yazar, calistirir, sonucu opt'a okur. 1 = Baslat, 0 = Iptal, -1 = acilamadi
+Function RunPs(s As String, ps As String, res As String) As Integer
+    Dim ts As Object, txt As String, k As Variant, v As String
+    RunPs = -1
+    On Error GoTo Fail
+    Set ts = fso.CreateTextFile(ps, True, True)      ' Unicode: Turkce harfler bozulmasin
+    ts.Write s
+    ts.Close
+    CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File " & Chr(34) & ps & Chr(34), 0, True
+
+    If Not fso.FileExists(res) Then Exit Function    ' PowerShell calismadi -> soru kutulari
+    Set ts = fso.OpenTextFile(res, 1, False, -1)
+    txt = ts.ReadAll
+    ts.Close
+    If KV(txt, "ERR") <> Chr(1) Then
+        AppMsg TR("Ayar penceresi a{c}{i}lamad{i}, sorularla devam edilecek.") & vbCrLf & vbCrLf & KV(txt, "ERR"), vbExclamation, MACRO_TITLE
+        Exit Function
+    End If
+    If KV(txt, "OK") <> "1" Then
+        RunPs = 0
+        Exit Function
+    End If
+    For Each k In defs.Keys
+        v = KV(txt, CStr(k))
+        If v <> Chr(1) Then opt(CStr(k)) = v
+    Next
+    RunPs = 1
+    Exit Function
+Fail:
+    RunPs = -1
+End Function
+
+' Gecici dosya yollari (TEMP klasoru)
+Function TempPath(fileName As String) As String
+    Dim tmp As String
+    tmp = Environ("TEMP")
+    If tmp = "" Then tmp = fso.GetSpecialFolder(2).Path
+    TempPath = fso.BuildPath(tmp, fileName)
+End Function
+
+Sub AddLn(s As String, ByVal lineText As String)
+    s = s & TR(lineText) & vbCrLf
+End Sub
+
+' Deger satirlari (yol vb.) harf kodu cevrilmeden
+Sub AddRaw(s As String, ByVal lineText As String)
+    s = s & lineText & vbCrLf
+End Sub
+
+Function PsQ(ByVal v As String) As String
+    PsQ = "'" & Replace(Replace(Replace(v, "'", "''"), ChrW(8217), "''"), ChrW(8216), "''") & "'"
+End Function
+
+' "ANAHTAR=deger" satirlarindan degeri okur; anahtar yoksa Chr(1)
+Function KV(txt As String, key As String) As String
+    Dim lines As Variant, i As Long, ln As String
+    KV = Chr(1)
+    lines = Split(Replace(txt, vbCr, ""), vbLf)
+    For i = 0 To UBound(lines)
+        ln = lines(i)
+        If Left(ln, 1) = ChrW(65279) Then ln = Mid(ln, 2)
+        If UCase(Left(ln, Len(key) + 1)) = UCase(key) & "=" Then
+            KV = Mid(ln, Len(key) + 2)
+            Exit Function
+        End If
+    Next
+End Function
+
+' ================= ORTAK: YARDIMCILAR =================
+Function SkipFolder(nm As String) As Boolean
+    Dim i As Long, w As String
+    SkipFolder = False
+    If Not IsArray(skipDirs) Then Exit Function
+    For i = 0 To UBound(skipDirs)
+        w = LCase(Trim(skipDirs(i)))
+        If w <> "" Then
+            If InStr(LCase(nm), w) > 0 Then
+                SkipFolder = True
+                Exit Function
+            End If
+        End If
+    Next
+End Function
+
+' Dizide ad var mi (buyuk/kucuk harf farksiz)
+Function InList(arr As Variant, nm As String) As Boolean
+    Dim i As Long
+    InList = False
+    If Not IsArray(arr) Then Exit Function
+    For i = LBound(arr) To UBound(arr)
+        If LCase(CStr(arr(i))) = LCase(nm) Then
+            InList = True
+            Exit Function
+        End If
+    Next
+End Function
+
+Function IsSavedAsm(d As Object) As Boolean
+    Dim t As Long, p As String
+    IsSavedAsm = False
+    If d Is Nothing Then Exit Function
+    On Error Resume Next
+    t = d.GetType
+    p = d.GetPathName
+    On Error GoTo 0
+    IsSavedAsm = (t = swDocASSEMBLY And p <> "")
+End Function
+
+' Rapor dosyasi (Unicode). Donus: yol ya da bos
+Function WriteReport(folder As String, fileName As String, txt As String) As String
+    Dim p As String, ts As Object
+    WriteReport = ""
+    On Error Resume Next
+    p = fso.BuildPath(folder, fileName)
+    Set ts = fso.CreateTextFile(p, True, True)
+    If Not ts Is Nothing Then
+        ts.Write txt
+        ts.Close
+        WriteReport = p
+    End If
+    On Error GoTo 0
+End Function
+
+Function Max2(a As Double, b As Double) As Double
+    If a > b Then Max2 = a Else Max2 = b
+End Function
+
+Function Min2(a As Double, b As Double) As Double
+    If a < b Then Min2 = a Else Min2 = b
+End Function
+
+
+Sub AppInit(ByVal macroName As String)
+    appAuto = False
+    Set appJob = CreateObject("Scripting.Dictionary")
+    appJob.CompareMode = 1
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object, ln As String, k As Long
+    Set f = CreateObject("Scripting.FileSystemObject")
+    p = f.BuildPath(Environ("TEMP"), "MontajEditor_is.txt")
+    If Not f.FileExists(p) Then Exit Sub
+    Set ts = f.OpenTextFile(p, 1, False, -1)
+    If ts Is Nothing Then Exit Sub
+    Do While Not ts.AtEndOfStream
+        ln = ts.ReadLine
+        k = InStr(ln, "=")
+        If k > 1 Then appJob(Trim(Left(ln, k - 1))) = Mid(ln, k + 1)
+    Loop
+    ts.Close
+    If StrComp(AppVal("MACRO", ""), macroName, vbTextCompare) <> 0 Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    f.DeleteFile p, True
+    If Format(Now, "yyyymmddhhnnss") > AppVal("EXPIRES", "0") Then
+        Set appJob = CreateObject("Scripting.Dictionary")
+        Exit Sub
+    End If
+    appAuto = True
+    AppWrite "status=started", False
+End Sub
+
+' Is dosyasindaki deger (yoksa varsayilan)
+Function AppVal(ByVal k As String, ByVal def As String) As String
+    AppVal = def
+    If appJob Is Nothing Then Exit Function
+    If appJob.Exists(k) Then AppVal = appJob(k)
+End Function
+
+' Sonuc dosyasina satir ekler (UTF-16)
+Sub AppWrite(ByVal s As String, ByVal append As Boolean)
+    If Not appAuto Then Exit Sub
+    On Error Resume Next
+    Dim f As Object, p As String, ts As Object
+    p = AppVal("RESULT", "")
+    If p = "" Then Exit Sub
+    Set f = CreateObject("Scripting.FileSystemObject")
+    If append And f.FileExists(p) Then
+        Set ts = f.OpenTextFile(p, 8, True, -1)
+    Else
+        Set ts = f.CreateTextFile(p, True, True)
+    End If
+    If ts Is Nothing Then Exit Sub
+    ts.WriteLine s
+    ts.Close
+End Sub
+
+' MsgBox yerine. Otomatik modda mesaj sonuca yazilir ve autoAns doner.
+Function AppMsg(ByVal prompt As String, Optional ByVal buttons As Long = 0, Optional ByVal title As String = "", Optional ByVal autoAns As Long = 1) As Long
+    If appAuto Then
+        AppWrite "msg=" & Replace(Replace(prompt, vbCrLf, "\n"), vbLf, "\n"), True
+        AppMsg = autoAns
+    Else
+        AppMsg = MsgBox(prompt, buttons, title)
+    End If
+End Function
+
+' InputBox yerine. Otomatik modda is dosyasindaki key degeri doner.
+Function AppText(ByVal prompt As String, ByVal title As String, ByVal def As String, ByVal key As String) As String
+    If appAuto Then
+        AppText = AppVal(key, def)
+    Else
+        AppText = InputBox(prompt, title, def)
+    End If
+End Function
+
+' Is dosyasindaki OPT.<ANAHTAR>=deger satirlarini ayar sozlugune yazar
+Sub AppOverlay(o As Object)
+    If Not appAuto Then Exit Sub
+    Dim k As Variant
+    For Each k In appJob.Keys
+        If UCase(Left(CStr(k), 4)) = "OPT." Then o(UCase(Mid(CStr(k), 5))) = appJob(k)
+    Next
+End Sub
+
+' Makro sonu: durum ve rapor dosyasi
+Sub AppDone(ByVal status As String, Optional ByVal report As String = "")
+    If report <> "" Then AppWrite "report=" & report, True
+    AppWrite "status=" & status, True
+End Sub
+
+' Evet/Hayir sorusunun otomatik cevabi: is dosyasinda key = yesValue ise Evet, degilse Hayir
+Function AppYN(ByVal key As String, ByVal yesValue As String, ByVal def As String) As Long
+    If StrComp(AppVal(key, def), yesValue, vbTextCompare) = 0 Then AppYN = vbYes Else AppYN = vbNo
+End Function
