@@ -25,7 +25,16 @@ if not exist "%REGASM%" (
   exit /b 1
 )
 if not exist "paket\%MODE%\Tezgah.dll" (
-  echo Paket yok: paket\%MODE%\Tezgah.dll
+  echo Paket yok: %CD%\paket\%MODE%\Tezgah.dll
+  echo.
+  if exist "src\Tezgah\Tezgah.csproj" (
+    echo Bu klasor KAYNAK KOD. GitHub Releases sayfasinda "Source code" degil,
+    echo "Assets" altindaki Tezgah-x.y.z-beta.zip dosyasini indirin.
+  ) else (
+    echo Zip'in icinden calistirmis olabilirsiniz: zip'e sag tik, "Tumunu ayikla",
+    echo sonra cikan Tezgah klasorundeki kur.bat'i yonetici olarak calistirin.
+  )
+  echo https://github.com/serdevir91/tezgah/releases/latest
   pause
   exit /b 1
 )

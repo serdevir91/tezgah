@@ -28,7 +28,7 @@
 
 ## Kurulum
 
-1. [Releases](../../releases) sayfasından son `Tezgah-x.y.z-beta.zip` dosyasını indirin.
+1. [Releases](../../releases) sayfasında **Assets** altındaki `Tezgah-x.y.z-beta.zip` dosyasını indirin. "Source code (zip)" kurulum paketi değildir, içinde `paket` klasörü yoktur.
 2. Zip'i `C:\` gibi kalıcı bir yere açın; içinden her sürümde aynı adlı `Tezgah` klasörü çıkar (`C:\Tezgah`).
 3. SOLIDWORKS'ü kapatın.
 4. `kur.bat` dosyasına sağ tık, **Yönetici olarak çalıştır**. RegAsm'ın `RA0000` uyarısı normaldir.
