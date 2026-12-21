@@ -1,0 +1,771 @@
+' ResimKontrol.swb
+' Acik montajdaki tum parca ve alt montajlari tarar; her biri icin teknik resim (.SLDDRW)
+' var mi yok mu, malzeme atanmis mi kontrol eder ve TeminSekli ile birlikte Excel'e yazar.
+'
+' Resim nerede aranir (sirayla):
+'   1. Modelin yaninda <model adi>.SLDDRW  (OtomatikTeknikResim boyle kaydeder)
+'   2. Bulunamazsa ana montaj klasoru ve alt klasorlerinde ayni adli resim (MONTAJ_KLASORUNU_TARA)
+'   3. EK_RESIM_KLASORU doluysa orada da (alt klasorler dahil)
+'   Resim baska klasorde bulunduysa Durum sutununda yazilir.
+'
+' TeminSekli: TopluOzellik'in yazdigi ozellik. Ozellik adi TopluOzellik ayarlarindan okunur
+'   (ayar ekrani > Ozellikler > TeminSekli ozellik adi); ayar yoksa "TeminSekli".
+'   Once bilesenin kullandigi konfigurasyonun sekmesine, bossa Custom sekmesine bakilir.
+'   Bos olanlar Excel'de "BOS" yazilir ve turuncu boyanir.
+'
+' Malzeme: parcaya SolidWorks malzemesi atanmis mi (Edit Material). Atanmissa malzeme adi,
+'   atanmamissa "YOK" yazilir. Montajlarda "-". KONF_AYRI_SATIR kapaliyken parcanin
+'   montajda kullanilan konfigurasyonlarindan birinde bile malzeme yoksa "YOK" sayilir.
+'
+' Hazir Alim parcanin resmi ya da malzemesi yoksa eksik sayilmaz, gri gosterilir
+' (OtomatikTeknikResim de hazir alim parcalarin resmini cikarmaz).
+'
+' Listelenmeyenler: bastirilmis, BOM'dan haric, zarf ve sanal bilesenler, Toolbox (LISTE_TOOLBOX).
+' Ayni dosya bir kez yazilir; Adet sutunu montajda kac kez kullanildigini gosterir.
+'
+' Excel: masaustune ResimKontrol_<montaj>_<tarih>.xlsx kaydedilir ve acilir.
+'   "Liste" sayfasi: tum bilesenler, once resmi eksikler, sonra diger eksikler; filtre acik.
+'   "Ozet" sayfasi : sayilar ve TeminSekli dagilimi.
+'   Excel kurulu degilse ayni liste masaustune .csv olarak kaydedilir.
+' Hicbir modeli degistirmez ve kaydetmez.
+' Calistirma: montaji ac > Tools > Macro > Run > dosya turu *.swb > bu dosya.
+
+Option Explicit
+
+' ===== AYARLAR =====
+Const EK_RESIM_KLASORU As String = ""          ' resimler ayri klasordeyse (ornek "D:\Resimler"), alt klasorler dahil
+Const MONTAJ_KLASORUNU_TARA As Boolean = True  ' modelin yaninda yoksa ana montaj klasoru + alt klasorlerde ara
+Const ALT_MONTAJLARI_LISTELE As Boolean = True ' alt montajlarin resmi de kontrol edilsin
+Const ANA_MONTAJI_LISTELE As Boolean = True    ' acik montajin kendi resmi de kontrol edilsin
+Const LISTE_TOOLBOX As Boolean = False         ' True: Toolbox parcalari da listelenir
+Const KONF_AYRI_SATIR As Boolean = False       ' True: ayni parcanin her konfigurasyonu ayri satir
+Const VARSAYILAN_TEMIN_ADI As String = "TeminSekli"
+
+Const swDocASSEMBLY As Long = 2
+Const REG_APP As String = "SWMacros"
+Const REG_SEC As String = "TopluOzellik"       ' TopluOzellik ayarlari (ozellik adi buradan okunur)
+
+' Liste alanlari (items icindeki dizi)
+Const F_AD As Long = 0
+Const F_TUR As Long = 1
+Const F_KONF As Long = 2
+Const F_ADET As Long = 3
+Const F_TEMIN As Long = 4
+Const F_RYOL As Long = 5
+Const F_YOL As Long = 6
+Const F_NOT As Long = 7
+Const F_MALZ As Long = 8     ' malzeme adi; "" = atanmamis, "-" = montaj, "?" = okunamadi
+Const F_SON As Long = 8
+
+' Satir gruplari (siralama)
+Const G_RESIMYOK As Long = 0
+Const G_EKSIK As Long = 1     ' resim var ama TeminSekli bos ya da malzeme yok
+Const G_GEREKMEZ As Long = 2  ' hazir alim, resim yok
+Const G_TAMAM As Long = 3
+
+' Excel sutunlari
+Const NCOL As Long = 11
+Const C_TEMIN As Long = 6
+Const C_MALZ As Long = 7
+Const C_RESIM As Long = 8
+Const C_DURUM As Long = 9
+
+Dim swApp As Object
+Dim fso As Object
+Dim drwIdx As Object      ' resim adi (uzantisiz) -> tam yol
+Dim scanned As Object     ' taranan klasorler
+Dim items As Object       ' dosya[|konfig] -> alan dizisi
+Dim skipped As Object     ' Toolbox vb. atlanan dosyalar
+Dim P_TEMIN As String     ' TeminSekli ozellik adi
+Dim T_HAZIR As String     ' "Hazir Alim" degeri
+
+Sub main()
+    Dim doc As Object, asm As Object, comps As Variant, i As Long
+    Dim asmPath As String, cfgName As String
+
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+
+    Set doc = swApp.ActiveDoc
+    If doc Is Nothing Then
+        MsgBox TR("{O}nce kontrol edilecek montaj{i} a{c}."), vbExclamation, "ResimKontrol"
+        Exit Sub
+    End If
+    If doc.GetType <> swDocASSEMBLY Then
+        MsgBox TR("A{c}{i}k belge bir montaj de{g}il. Montaj{i} a{c}{i}p tekrar {c}al{i}{s}t{i}r."), vbExclamation, "ResimKontrol"
+        Exit Sub
+    End If
+
+    LoadNames
+    Set drwIdx = NewDict
+    Set scanned = NewDict
+    Set items = NewDict
+    Set skipped = NewDict
+
+    asmPath = doc.GetPathName
+    Set asm = doc
+
+    ' Hafif (lightweight) bilesenlerin ozellikleri okunamaz, once cozulur
+    On Error Resume Next
+    asm.ResolveAllLightWeightComponents False
+    On Error GoTo 0
+
+    If MONTAJ_KLASORUNU_TARA And asmPath <> "" Then ScanFolder fso.GetParentFolderName(asmPath), True
+    If EK_RESIM_KLASORU <> "" Then ScanFolder EK_RESIM_KLASORU, True
+
+    If ANA_MONTAJI_LISTELE And asmPath <> "" Then
+        cfgName = ""
+        On Error Resume Next
+        cfgName = doc.ConfigurationManager.ActiveConfiguration.Name
+        On Error GoTo 0
+        AddItem asmPath, cfgName, doc, "Ana Montaj"
+    End If
+
+    comps = Empty
+    On Error Resume Next
+    comps = asm.GetComponents(False)
+    On Error GoTo 0
+    If IsArray(comps) Then
+        For i = 0 To UBound(comps)
+            AddComp comps(i)
+        Next
+    End If
+
+    If items.Count = 0 Then
+        MsgBox TR("Montajda listelenecek bile{s}en bulunamad{i}."), vbExclamation, "ResimKontrol"
+        Exit Sub
+    End If
+
+    WriteOutput asmPath
+End Sub
+
+' ================= BILESENLER =================
+Sub AddComp(ByVal c As Object)
+    Dim p As String, cfg As String, key As String, it As Variant, mdoc As Object, isAsm As Boolean
+    If Not CountsInBom(c) Then Exit Sub
+    On Error Resume Next
+    p = "": p = c.GetPathName
+    cfg = "": cfg = c.ReferencedConfiguration
+    On Error GoTo 0
+    If p = "" Then Exit Sub
+    If skipped.Exists(p) Then Exit Sub
+    isAsm = (LCase(fso.GetExtensionName(p)) = "sldasm")
+    If isAsm And Not ALT_MONTAJLARI_LISTELE Then Exit Sub
+
+    key = ItemKey(p, cfg)
+    If items.Exists(key) Then
+        it = items(key)
+        it(F_ADET) = it(F_ADET) + 1
+        If Not KONF_AYRI_SATIR Then
+            ' Yeni bir konfigurasyon: onun malzemesine de bak
+            If AddCfg(it, cfg) And Not isAsm And it(F_MALZ) <> "" And it(F_MALZ) <> "?" Then
+                Set mdoc = Nothing
+                On Error Resume Next
+                Set mdoc = c.GetModelDoc2
+                On Error GoTo 0
+                If Not mdoc Is Nothing Then
+                    If ReadMaterial(mdoc, cfg) = "" Then
+                        it(F_MALZ) = ""
+                        it(F_NOT) = AddNote(CStr(it(F_NOT)), TR("Malzeme yok: [") & cfg & "]")
+                    End If
+                End If
+            End If
+        End If
+        items(key) = it
+        Exit Sub
+    End If
+
+    Set mdoc = Nothing
+    On Error Resume Next
+    Set mdoc = c.GetModelDoc2
+    On Error GoTo 0
+    If Not mdoc Is Nothing And Not LISTE_TOOLBOX Then
+        If IsToolbox(mdoc) Then
+            skipped(p) = True
+            Exit Sub
+        End If
+    End If
+
+    If isAsm Then AddItem p, cfg, mdoc, "Montaj" Else AddItem p, cfg, mdoc, TR("Par{c}a")
+End Sub
+
+Sub AddItem(p As String, cfg As String, mdoc As Object, tur As String)
+    Dim it(F_SON) As Variant, drw As String, nt As String
+    it(F_AD) = fso.GetFileName(p)
+    it(F_TUR) = tur
+    it(F_KONF) = cfg
+    it(F_ADET) = 1
+    it(F_TEMIN) = ""
+    it(F_MALZ) = "-"
+    nt = ""
+    If mdoc Is Nothing Then
+        If Not fso.FileExists(p) Then
+            nt = TR("Model dosyas{i} bulunamad{i}")
+        Else
+            nt = TR("Model y{u}klenemedi, {o}zellikler okunamad{i}")
+        End If
+    Else
+        it(F_TEMIN) = ReadTemin(mdoc, cfg)
+    End If
+    If LCase(fso.GetExtensionName(p)) = "sldprt" Then
+        If mdoc Is Nothing Then it(F_MALZ) = "?" Else it(F_MALZ) = ReadMaterial(mdoc, cfg)
+    End If
+
+    drw = FindDrawing(p)
+    If drw <> "" Then
+        If LCase(fso.GetParentFolderName(drw)) <> LCase(fso.GetParentFolderName(p)) Then
+            nt = AddNote(nt, TR("Resim farkl{i} klas{o}rde"))
+        End If
+    End If
+    it(F_RYOL) = drw
+    it(F_YOL) = p
+    it(F_NOT) = nt
+    items.Add ItemKey(p, cfg), it
+End Sub
+
+Function ItemKey(p As String, cfg As String) As String
+    If KONF_AYRI_SATIR Then ItemKey = p & "|" & cfg Else ItemKey = p
+End Function
+
+' Konfigurasyon sutununa farkli konfigurasyonu ekler; yeni eklendiyse True
+Function AddCfg(it As Variant, cfg As String) As Boolean
+    Dim parts As Variant, i As Long
+    AddCfg = False
+    If cfg = "" Then Exit Function
+    parts = Split(it(F_KONF), "; ")
+    For i = 0 To UBound(parts)
+        If LCase(parts(i)) = LCase(cfg) Then Exit Function
+    Next
+    If it(F_KONF) = "" Then it(F_KONF) = cfg Else it(F_KONF) = it(F_KONF) & "; " & cfg
+    AddCfg = True
+End Function
+
+' Bilesen (ve ust montajlari) BOM'a girer mi? Bastirilmis / BOM'dan haric / zarf / sanal -> hayir
+Function CountsInBom(c As Object) As Boolean
+    Dim p As Object, q As Object, depth As Long
+    CountsInBom = False
+    If Not CompOk(c, True) Then Exit Function
+    On Error Resume Next
+    Set p = Nothing
+    Set p = c.GetParent
+    On Error GoTo 0
+    Do While Not p Is Nothing And depth < 50
+        If Not CompOk(p, False) Then Exit Function
+        depth = depth + 1
+        Set q = Nothing
+        On Error Resume Next
+        Set q = p.GetParent
+        On Error GoTo 0
+        Set p = q
+    Loop
+    CountsInBom = True
+End Function
+
+Function CompOk(c As Object, self As Boolean) As Boolean
+    Dim b As Boolean
+    CompOk = False
+    On Error Resume Next
+    b = False: b = c.IsSuppressed
+    If b Then Exit Function
+    b = False: b = c.ExcludeFromBOM
+    If b Then Exit Function
+    If self Then
+        b = False: b = c.IsEnvelope
+        If b Then Exit Function
+        b = False: b = c.IsVirtual
+        If b Then Exit Function
+    End If
+    CompOk = True
+End Function
+
+Function IsToolbox(doc As Object) As Boolean
+    On Error Resume Next
+    IsToolbox = (doc.Extension.ToolboxPartType <> 0)
+End Function
+
+' ================= MALZEME =================
+' Parcaya atanmis SolidWorks malzemesi; atanmamissa ""
+Function ReadMaterial(mdoc As Object, cfg As String) As String
+    Dim db As String
+    ReadMaterial = ""
+    On Error Resume Next
+    ReadMaterial = Trim(mdoc.GetMaterialPropertyName2(cfg, db))
+End Function
+
+' ================= TEMIN SEKLI =================
+Sub LoadNames()
+    P_TEMIN = Trim(DecTxt(GetSetting(REG_APP, REG_SEC, "P_TEMIN", "")))
+    If P_TEMIN = "" Then P_TEMIN = VARSAYILAN_TEMIN_ADI
+    T_HAZIR = Trim(DecTxt(GetSetting(REG_APP, REG_SEC, "V_HAZIR", "")))
+    If T_HAZIR = "" Then T_HAZIR = TR("Haz{i}r Al{i}m")
+End Sub
+
+' Once konfigurasyon sekmesi, bossa Custom sekmesi
+Function ReadTemin(mdoc As Object, cfg As String) As String
+    Dim v As String, cpm As Object
+    On Error Resume Next
+    If cfg <> "" Then
+        Set cpm = Nothing
+        Set cpm = mdoc.Extension.CustomPropertyManager(cfg)
+        v = PropAny(cpm)
+    End If
+    If v = "" Then
+        Set cpm = Nothing
+        Set cpm = mdoc.Extension.CustomPropertyManager("")
+        v = PropAny(cpm)
+    End If
+    ReadTemin = v
+End Function
+
+' Ozellik adi birebir yoksa "Temin Sekli", "TEMIN_SEKLI" gibi yazimlar da kabul edilir
+Function PropAny(cpm As Object) As String
+    Dim nms As Variant, i As Long, want As String
+    PropAny = ""
+    If cpm Is Nothing Then Exit Function
+    PropAny = PropText(cpm, P_TEMIN)
+    If PropAny <> "" Then Exit Function
+    want = Norm(P_TEMIN)
+    On Error Resume Next
+    nms = Empty
+    nms = cpm.GetNames
+    On Error GoTo 0
+    If Not IsArray(nms) Then Exit Function
+    For i = 0 To UBound(nms)
+        If Norm(CStr(nms(i))) = want Or Norm(CStr(nms(i))) = "teminsekli" Then
+            PropAny = PropText(cpm, CStr(nms(i)))
+            If PropAny <> "" Then Exit Function
+        End If
+    Next
+End Function
+
+Function PropText(cpm As Object, nm As String) As String
+    Dim valOut As String, resOut As String, wasRes As Boolean
+    On Error Resume Next
+    cpm.Get5 nm, False, valOut, resOut, wasRes
+    PropText = Trim(resOut)
+    If PropText = "" Then PropText = Trim(valOut)
+End Function
+
+' ================= RESIM ARAMA =================
+Function FindDrawing(p As String) As String
+    Dim c As String, b As String
+    FindDrawing = ""
+    b = fso.GetBaseName(p)
+    c = fso.BuildPath(fso.GetParentFolderName(p), b & ".SLDDRW")
+    If fso.FileExists(c) Then
+        FindDrawing = c
+        Exit Function
+    End If
+    If drwIdx.Exists(b) Then FindDrawing = drwIdx(b)
+End Function
+
+Sub ScanFolder(ByVal d As String, deep As Boolean)
+    Dim fld As Object, f As Object, sf As Object, b As String
+    If d = "" Then Exit Sub
+    If scanned.Exists(d) Then Exit Sub
+    scanned(d) = True
+    On Error GoTo Done
+    If Not fso.FolderExists(d) Then Exit Sub
+    Set fld = fso.GetFolder(d)
+    For Each f In fld.Files
+        If LCase(fso.GetExtensionName(f.Name)) = "slddrw" Then
+            If Left(f.Name, 2) <> "~$" Then
+                b = fso.GetBaseName(f.Name)
+                If Not drwIdx.Exists(b) Then drwIdx.Add b, f.Path
+            End If
+        End If
+    Next
+    If deep Then
+        For Each sf In fld.SubFolders
+            If Left(sf.Name, 1) <> "~" And Left(sf.Name, 1) <> "." Then ScanFolder sf.Path, True
+        Next
+    End If
+Done:
+End Sub
+
+' ================= DURUM =================
+Function IsHazir(it As Variant) As Boolean
+    IsHazir = (Norm(CStr(it(F_TEMIN))) = Norm(T_HAZIR))
+End Function
+
+Function ResimEksik(it As Variant) As Boolean
+    ResimEksik = (it(F_RYOL) = "" And Not IsHazir(it))
+End Function
+
+Function MalzEksik(it As Variant) As Boolean
+    MalzEksik = (it(F_MALZ) = "" And Not IsHazir(it))
+End Function
+
+Function RowGroup(it As Variant) As Long
+    If ResimEksik(it) Then
+        RowGroup = G_RESIMYOK
+    ElseIf it(F_TEMIN) = "" Or MalzEksik(it) Then
+        RowGroup = G_EKSIK
+    ElseIf it(F_RYOL) = "" Then
+        RowGroup = G_GEREKMEZ
+    Else
+        RowGroup = G_TAMAM
+    End If
+End Function
+
+Function RowStatus(it As Variant) As String
+    Dim s As String
+    s = ""
+    If it(F_RYOL) = "" Then
+        If IsHazir(it) Then s = TR("Haz{i}r al{i}m - resim gerekmez") Else s = "Teknik resim yok"
+    End If
+    If it(F_TEMIN) = "" Then s = Cat(s, P_TEMIN & TR(" bo{s}"), ", ")
+    If MalzEksik(it) Then s = Cat(s, "Malzeme yok", ", ")
+    If s = "" Then s = "Tamam"
+    RowStatus = AddNote(s, CStr(it(F_NOT)))
+End Function
+
+' ================= CIKTI =================
+Sub WriteOutput(asmPath As String)
+    Dim n As Long, r As Long, k As Variant, it As Variant, g As Long
+    Dim keys() As String, sk() As String, grp() As Long, hz() As Boolean
+    Dim data() As Variant, hdr As Variant, outPath As String, asmName As String
+    Dim cnt(6) As Long   ' 0 VAR, 1 resim YOK, 2 hazir resim gerekmez, 3 Temin bos, 4 malzeme yok, 5 model yuklenemedi
+    Dim dist As Object, dv As String, a As Variant
+
+    n = items.Count
+    ReDim keys(1 To n): ReDim sk(1 To n): ReDim grp(1 To n): ReDim hz(1 To n)
+    r = 0
+    For Each k In items.Keys
+        r = r + 1
+        it = items(k)
+        keys(r) = k
+        sk(r) = RowGroup(it) & "|" & LCase(it(F_AD)) & "|" & LCase(it(F_KONF))
+    Next
+    QSort sk, keys, 1, n
+
+    hdr = Array("No", TR("Dosya Ad{i}"), TR("T{u}r"), TR("Konfig{u}rasyon"), "Adet", P_TEMIN, _
+                "Malzeme", "Teknik Resim", "Durum", "Teknik Resim Yolu", "Model Yolu")
+    ReDim data(1 To n, 1 To NCOL)
+    Set dist = NewDict
+    For r = 1 To n
+        it = items(keys(r))
+        g = RowGroup(it)
+        grp(r) = g
+        hz(r) = IsHazir(it)
+        data(r, 1) = r
+        data(r, 2) = it(F_AD)
+        data(r, 3) = it(F_TUR)
+        data(r, 4) = it(F_KONF)
+        data(r, 5) = it(F_ADET)
+        If it(F_TEMIN) = "" Then data(r, C_TEMIN) = TR("BO{S}") Else data(r, C_TEMIN) = it(F_TEMIN)
+        If it(F_MALZ) = "" Then data(r, C_MALZ) = "YOK" Else data(r, C_MALZ) = it(F_MALZ)
+        If it(F_RYOL) <> "" Then data(r, C_RESIM) = "VAR" Else data(r, C_RESIM) = "YOK"
+        data(r, C_DURUM) = RowStatus(it)
+        data(r, 10) = it(F_RYOL)
+        data(r, 11) = it(F_YOL)
+
+        If it(F_RYOL) <> "" Then cnt(0) = cnt(0) + 1
+        If ResimEksik(it) Then cnt(1) = cnt(1) + 1
+        If g = G_GEREKMEZ Then cnt(2) = cnt(2) + 1
+        If it(F_TEMIN) = "" Then cnt(3) = cnt(3) + 1
+        If MalzEksik(it) Then cnt(4) = cnt(4) + 1
+        If InStr(1, it(F_NOT), "Model ", vbTextCompare) > 0 Then cnt(5) = cnt(5) + 1
+
+        dv = data(r, C_TEMIN)
+        If Not dist.Exists(dv) Then dist.Add dv, Array(0&, 0&, 0&, 0&)
+        a = dist(dv)
+        a(0) = a(0) + 1
+        If it(F_RYOL) <> "" Then a(1) = a(1) + 1 Else a(2) = a(2) + 1
+        If it(F_MALZ) = "" Then a(3) = a(3) + 1
+        dist(dv) = a
+    Next
+
+    If asmPath <> "" Then asmName = fso.GetBaseName(asmPath) Else asmName = "Montaj"
+
+    outPath = WriteExcel(data, hdr, grp, hz, n, asmName, asmPath, dist, cnt)
+    If outPath = "" Then outPath = WriteCsv(data, hdr, n, asmName)
+
+    Dim msg As String
+    msg = TR("Kontrol edilen bile{s}en: ") & n & vbCrLf & vbCrLf & _
+          TR("Teknik resmi VAR: ") & cnt(0) & vbCrLf & _
+          TR("Teknik resmi YOK: ") & cnt(1) & vbCrLf & _
+          TR("Haz{i}r al{i}m (resim gerekmez): ") & cnt(2) & vbCrLf & _
+          P_TEMIN & TR(" BO{S}: ") & cnt(3) & vbCrLf & _
+          TR("Malzeme girilmemi{s} par{c}a: ") & cnt(4) & vbCrLf
+    If cnt(5) > 0 Then msg = msg & TR("Model y{u}klenemeyen: ") & cnt(5) & vbCrLf
+    If outPath <> "" Then
+        msg = msg & vbCrLf & "Rapor: " & outPath
+    Else
+        msg = msg & vbCrLf & TR("Rapor dosyas{i} kaydedilemedi.")
+    End If
+    MsgBox msg, vbInformation, "ResimKontrol"
+End Sub
+
+Function OutFile(asmName As String, ext As String) As String
+    Dim dirOut As String
+    On Error Resume Next
+    dirOut = CreateObject("WScript.Shell").SpecialFolders("Desktop")
+    If dirOut = "" Or Not fso.FolderExists(dirOut) Then dirOut = Environ("TEMP")
+    OutFile = fso.BuildPath(dirOut, "ResimKontrol_" & asmName & "_" & Format(Now, "yyyymmdd_hhnnss") & "." & ext)
+End Function
+
+' Donus: kaydedilen dosya yolu; Excel yoksa / hata olursa ""
+Function WriteExcel(data() As Variant, hdr As Variant, grp() As Long, hz() As Boolean, n As Long, _
+                    asmName As String, asmPath As String, dist As Object, cnt() As Long) As String
+    Dim xl As Object, wb As Object, ws As Object, ws2 As Object, r As Long, outPath As String
+    Dim k As Variant, a As Variant, row As Long, errText As String
+    Dim redB As Long, redF As Long, orgB As Long, orgF As Long, grnB As Long, grnF As Long, gryB As Long, gryF As Long
+
+    redB = RGB(255, 199, 206): redF = RGB(156, 0, 6)
+    orgB = RGB(255, 235, 156): orgF = RGB(156, 87, 0)
+    grnB = RGB(198, 239, 206): grnF = RGB(0, 97, 0)
+    gryB = RGB(230, 230, 230): gryF = RGB(89, 89, 89)
+
+    WriteExcel = ""
+    On Error Resume Next
+    Set xl = CreateObject("Excel.Application")
+    On Error GoTo 0
+    If xl Is Nothing Then Exit Function
+
+    On Error GoTo Fail
+    xl.ScreenUpdating = False
+    xl.DisplayAlerts = False
+    Set wb = xl.Workbooks.Add
+    Do While wb.Worksheets.Count > 1
+        wb.Worksheets(wb.Worksheets.Count).Delete
+    Loop
+
+    ' ---- Liste ----
+    Set ws = wb.Worksheets(1)
+    ws.Name = "Liste"
+    ws.Range("D:D").NumberFormat = "@"
+    ws.Range("A1").Resize(1, NCOL).Value = hdr
+    ws.Range("A2").Resize(n, NCOL).Value = data
+    With ws.Range("A1").Resize(1, NCOL)
+        .Font.Bold = True
+        .Font.Color = RGB(255, 255, 255)
+        .Interior.Color = RGB(31, 78, 121)
+    End With
+
+    For r = 1 To n
+        row = r + 1
+        ' Teknik resim
+        If data(r, C_RESIM) = "VAR" Then
+            Paint ws.Cells(row, C_RESIM), grnB, grnF
+        ElseIf hz(r) Then
+            Paint ws.Cells(row, C_RESIM), gryB, gryF
+        Else
+            Paint ws.Cells(row, C_RESIM), redB, redF
+        End If
+        ' TeminSekli
+        If data(r, C_TEMIN) = TR("BO{S}") Then Paint ws.Cells(row, C_TEMIN), orgB, orgF
+        ' Malzeme
+        If data(r, C_MALZ) = "YOK" Then
+            If hz(r) Then Paint ws.Cells(row, C_MALZ), gryB, gryF Else Paint ws.Cells(row, C_MALZ), orgB, orgF
+        End If
+        ' Durum
+        Select Case grp(r)
+            Case G_RESIMYOK: Paint ws.Cells(row, C_DURUM), redB, redF
+            Case G_EKSIK: Paint ws.Cells(row, C_DURUM), orgB, orgF
+            Case G_GEREKMEZ: Paint ws.Cells(row, C_DURUM), gryB, gryF
+        End Select
+    Next
+
+    With ws.Range("A1").Resize(n + 1, NCOL)
+        .Borders.LineStyle = 1
+        .Borders.Color = RGB(191, 191, 191)
+        .AutoFilter
+    End With
+    ws.Range("A:A").HorizontalAlignment = -4108
+    ws.Range("E:E").HorizontalAlignment = -4108
+    ws.Columns(C_RESIM).HorizontalAlignment = -4108
+    ws.Columns("A:I").AutoFit
+    ws.Columns("J:K").ColumnWidth = 70
+
+    ' ---- Ozet ----
+    Set ws2 = wb.Worksheets.Add(, ws)
+    ws2.Name = TR("{O}zet")
+    ws2.Cells(1, 1).Value = TR("Teknik Resim Kontrol{u}")
+    ws2.Cells(1, 1).Font.Bold = True
+    ws2.Cells(1, 1).Font.Size = 14
+    ws2.Cells(3, 1).Value = "Montaj": ws2.Cells(3, 2).Value = asmName
+    ws2.Cells(4, 1).Value = TR("Klas{o}r"): ws2.Cells(4, 2).Value = fso.GetParentFolderName(asmPath)
+    ws2.Cells(5, 1).Value = "Tarih": ws2.Cells(5, 2).Value = Format(Now, "dd.mm.yyyy hh:nn")
+    ws2.Cells(7, 1).Value = TR("Kontrol edilen bile{s}en"): ws2.Cells(7, 2).Value = n
+    ws2.Cells(8, 1).Value = TR("Teknik resmi VAR"): ws2.Cells(8, 2).Value = cnt(0)
+    ws2.Cells(9, 1).Value = TR("Teknik resmi YOK"): ws2.Cells(9, 2).Value = cnt(1)
+    ws2.Cells(10, 1).Value = TR("Haz{i}r al{i}m, resim gerekmez"): ws2.Cells(10, 2).Value = cnt(2)
+    ws2.Cells(11, 1).Value = P_TEMIN & TR(" BO{S}"): ws2.Cells(11, 2).Value = cnt(3)
+    ws2.Cells(12, 1).Value = TR("Malzeme girilmemi{s} par{c}a"): ws2.Cells(12, 2).Value = cnt(4)
+    ws2.Cells(13, 1).Value = TR("Model y{u}klenemeyen"): ws2.Cells(13, 2).Value = cnt(5)
+    Paint ws2.Cells(9, 2), redB, redF
+    Paint ws2.Cells(11, 2), orgB, orgF
+    Paint ws2.Cells(12, 2), orgB, orgF
+    ws2.Range("A7:A13").Font.Bold = True
+
+    ws2.Cells(15, 1).Value = P_TEMIN & TR(" da{g}{i}l{i}m{i}")
+    ws2.Cells(15, 1).Font.Bold = True
+    ws2.Cells(16, 1).Value = TR("De{g}er")
+    ws2.Cells(16, 2).Value = TR("Bile{s}en")
+    ws2.Cells(16, 3).Value = "Resmi var"
+    ws2.Cells(16, 4).Value = "Resmi yok"
+    ws2.Cells(16, 5).Value = "Malzemesi yok"
+    With ws2.Range("A16:E16")
+        .Font.Bold = True
+        .Font.Color = RGB(255, 255, 255)
+        .Interior.Color = RGB(31, 78, 121)
+    End With
+    row = 16
+    For Each k In dist.Keys
+        row = row + 1
+        a = dist(k)
+        ws2.Cells(row, 1).NumberFormat = "@"
+        ws2.Cells(row, 1).Value = k
+        ws2.Cells(row, 2).Value = a(0)
+        ws2.Cells(row, 3).Value = a(1)
+        ws2.Cells(row, 4).Value = a(2)
+        ws2.Cells(row, 5).Value = a(3)
+        If k = TR("BO{S}") Then Paint ws2.Cells(row, 1), orgB, orgF
+    Next
+    ws2.Range("A16").Resize(row - 15, 5).Borders.LineStyle = 1
+    ws2.Columns("A:E").AutoFit
+
+    ' ---- Goster ve kaydet ----
+    ws.Activate
+    xl.ScreenUpdating = True
+    xl.Visible = True
+    On Error Resume Next
+    xl.ActiveWindow.SplitRow = 1
+    xl.ActiveWindow.SplitColumn = 0
+    xl.ActiveWindow.FreezePanes = True
+    Err.Clear
+    outPath = OutFile(asmName, "xlsx")
+    wb.SaveAs outPath, 51
+    If Err.Number = 0 Then
+        WriteExcel = outPath
+    Else
+        WriteExcel = TR("kaydedilemedi, liste Excel'de a{c}{i}k")
+    End If
+    xl.DisplayAlerts = True
+    Exit Function
+
+Fail:
+    errText = Err.Description
+    Resume FailClean
+FailClean:
+    On Error Resume Next
+    MsgBox TR("Excel'e yaz{i}l{i}rken hata: ") & errText & vbCrLf & TR("Liste .csv olarak kaydedilecek."), vbExclamation, "ResimKontrol"
+    If Not wb Is Nothing Then wb.Close False
+    xl.Quit
+    WriteExcel = ""
+End Function
+
+Sub Paint(cell As Object, back As Long, fore As Long)
+    cell.Interior.Color = back
+    cell.Font.Color = fore
+    cell.Font.Bold = True
+End Sub
+
+' Excel yoksa: UTF-16, sekme ayracli (Excel dogrudan acar)
+Function WriteCsv(data() As Variant, hdr As Variant, n As Long, asmName As String) As String
+    Dim p As String, ts As Object, r As Long, c As Long, s As String
+    WriteCsv = ""
+    On Error GoTo Fail
+    p = OutFile(asmName, "csv")
+    Set ts = fso.CreateTextFile(p, True, True)
+    ts.WriteLine Join(hdr, vbTab)
+    For r = 1 To n
+        s = ""
+        For c = 1 To NCOL
+            If c > 1 Then s = s & vbTab
+            s = s & CStr(data(r, c))
+        Next
+        ts.WriteLine s
+    Next
+    ts.Close
+    WriteCsv = p
+    On Error Resume Next
+    CreateObject("WScript.Shell").Run """" & p & """"
+    Exit Function
+Fail:
+    WriteCsv = ""
+End Function
+
+' ================= YARDIMCILAR =================
+Function NewDict() As Object
+    Set NewDict = CreateObject("Scripting.Dictionary")
+    NewDict.CompareMode = 1
+End Function
+
+Function Cat(a As String, b As String, sep As String) As String
+    If b = "" Then
+        Cat = a
+    ElseIf a = "" Then
+        Cat = b
+    Else
+        Cat = a & sep & b
+    End If
+End Function
+
+Function AddNote(a As String, b As String) As String
+    AddNote = Cat(a, b, " | ")
+End Function
+
+' sk'ye gore sirala, ks birlikte tasinir
+Sub QSort(sk() As String, ks() As String, ByVal lo As Long, ByVal hi As Long)
+    Dim i As Long, j As Long, pv As String, t As String
+    If lo >= hi Then Exit Sub
+    i = lo: j = hi
+    pv = sk((lo + hi) \ 2)
+    Do While i <= j
+        Do While StrComp(sk(i), pv, vbTextCompare) < 0: i = i + 1: Loop
+        Do While StrComp(sk(j), pv, vbTextCompare) > 0: j = j - 1: Loop
+        If i <= j Then
+            t = sk(i): sk(i) = sk(j): sk(j) = t
+            t = ks(i): ks(i) = ks(j): ks(j) = t
+            i = i + 1: j = j - 1
+        End If
+    Loop
+    If lo < j Then QSort sk, ks, lo, j
+    If i < hi Then QSort sk, ks, i, hi
+End Sub
+
+' Karsilastirma icin: Turkce harfler, bosluk, alt cizgi ve tire atilir, kucuk harf
+Function Norm(ByVal s As String) As String
+    s = Replace(s, ChrW(304), "i"): s = Replace(s, ChrW(305), "i")
+    s = Replace(s, ChrW(350), "s"): s = Replace(s, ChrW(351), "s")
+    s = Replace(s, ChrW(286), "g"): s = Replace(s, ChrW(287), "g")
+    s = Replace(s, ChrW(199), "c"): s = Replace(s, ChrW(231), "c")
+    s = Replace(s, ChrW(214), "o"): s = Replace(s, ChrW(246), "o")
+    s = Replace(s, ChrW(220), "u"): s = Replace(s, ChrW(252), "u")
+    s = Replace(s, " ", ""): s = Replace(s, "_", ""): s = Replace(s, "-", "")
+    Norm = LCase(Trim(s))
+End Function
+
+' Kayit defterindeki TopluOzellik ayarlari: g -> &#287; biciminde saklanir
+Function DecTxt(ByVal s As String) As String
+    Dim p As Long, q As Long, r As String, num As String
+    p = InStr(s, "&#")
+    Do While p > 0
+        q = InStr(p, s, ";")
+        If q = 0 Then Exit Do
+        num = Mid(s, p + 2, q - p - 2)
+        If num <> "" And num Like String(Len(num), "#") And Len(num) <= 5 Then
+            r = r & Left(s, p - 1) & ChrW(CLng(num))
+            s = Mid(s, q + 1)
+        Else
+            r = r & Left(s, p + 1)
+            s = Mid(s, p + 2)
+        End If
+        p = InStr(s, "&#")
+    Loop
+    DecTxt = r & s
+End Function
+
+' Turkce harf kodlari: {g}=g yumusak, {i}=noktasiz i, {I}=noktali I, {s}=s cedilla, {c}, {o}, {u}
+' (makro dosyasi duz ASCII kalsin diye)
+Function TR(ByVal s As String) As String
+    s = Replace(s, "{g}", ChrW(287)): s = Replace(s, "{G}", ChrW(286))
+    s = Replace(s, "{i}", ChrW(305)): s = Replace(s, "{I}", ChrW(304))
+    s = Replace(s, "{s}", ChrW(351)): s = Replace(s, "{S}", ChrW(350))
+    s = Replace(s, "{c}", ChrW(231)): s = Replace(s, "{C}", ChrW(199))
+    s = Replace(s, "{o}", ChrW(246)): s = Replace(s, "{O}", ChrW(214))
+    s = Replace(s, "{u}", ChrW(252)): s = Replace(s, "{U}", ChrW(220))
+    TR = s
+End Function

@@ -15,15 +15,31 @@
 ' TeminSekli otomatik karar (sirayla, ilk uyan gecerli):
 '   1. Montaj dosyasi (.SLDASM)                               -> Montaj
 '   2. Toolbox parcasi veya 3Dfindit/tedarikci ozelligi var  -> Hazir Alim
-'   3. Kaynakli yapi (weldment / structural member)          -> Kaynakli Imalat
-'   4. Sheet metal, en az bir bukum var                       -> Bukum
-'   5. Sheet metal, hic bukum yok (duz levha)                 -> Lazer Kesim
-'   6. Ice aktarilmis govde (STEP/IGES vb. indirilen dosya)    -> Hazir Alim
-'   7. Diger tum parcalar                                     -> Talasli Imalat
+'   3. Ice aktarilmis govde (STEP/IGES, agacta BaseBody/Import) -> Hazir Alim (her zaman)
+'   3b. Dosya adinda HAZIR_ISIMLER kelimesi (civata, somun, DIN, rulman, yay...) -> Hazir Alim
+'   3c. Malzemesi HAZIR_MALZEMELER listesinde (bakir vb.)    -> Hazir Alim
+'   4a. Weldment, tek govdeli structural member (IPE, NPU, kutu) -> PROFIL ayari
+'       (ayar ekrani > Temin Sekli > Profil parcalar: Hazir Alim ya da Kaynakli Imalat)
+'   4b. Weldment, birden fazla govde (kaynakli yapi)         -> Kaynakli Imalat
+'   5. Sheet metal, en az bir bukum var                       -> Bukum
+'   6. Sheet metal, hic bukum yok (duz levha)                 -> Lazer Kesim
+'   7. Sheet metal OLMAYAN ama geometrisi duz levha olan parca -> Lazer Kesim
+'      (sabit kalinlik, tum kenarlar kalinliga dik; kalinlik <= LAZER_MAX_KALINLIK_MM;
+'       en >= LEVHA_MIN_EN_ORANI x kalinlik, yoksa dolu cubuk sayilir -> Talasli;
+'       havsa / dis acilmis delikler engel degil)
+'   8. Profil / boru boy kesimi (ince cidar, duvarlar tum boy boyunca) -> PROFIL ayari (4a ile ayni)
+'      (kutu profil, boru, IPE / NPU / kosebent; uc tirnak / centik, duvar delik / kanal,
+'       gonye kesim ve kisa parcalar dahil)
+'   9. Diger tum parcalar (pah, kademe, tornalama, cep vb.)   -> Talasli Imalat
+' Elle girilmis Hazir Alim degeri korunur (KEEPHAZIR, varsayilan acik).
+' HIZ: islem boyunca belgeler gorunmez acilir; her dosya kendi hata yakalayicisiyla islenir,
+'      bir dosyadaki hata makroyu durdurmaz (dosya sonda listelenir).
 ' Yazilan degerler ve property adlari ayar ekranindan degistirilebilir (PDM kartiyla ayni olmali).
 '
 ' Adet: bastirilmis, BOM'dan haric, zarf ve sanal bilesenler sayilmaz.
 ' Ana montajda hic kullanilmayan dosyanin Adet'ine dokunulmaz, sonda listelenir.
+' "Ana montajda kullanilmayan parcalara dokunma" (ONLYUSED, varsayilan acik): ana montajda hic
+' kullanilmayan ya da sadece bastirilmis (suppressed) duran dosyalar acilmaz, hicbir ozellik yazilmaz.
 '
 ' Deneme modu: dosyalar incelenir, hicbir sey yazilmaz ve kaydedilmez.
 ' Rapor: masaustune TopluOzellik_Rapor_<tarih>.csv (Excel ile acilir).
@@ -40,6 +56,22 @@ Const swCustomInfoText As Long = 30
 Const swCustomPropertyReplaceValue As Long = 2
 Const REG_APP As String = "SWMacros"
 Const REG_SEC As String = "TopluOzellik"
+
+' ===== TEMIN SEKLI GEOMETRI AYARLARI =====
+Const LAZER_MAX_KALINLIK_MM As Double = 25   ' bundan kalin duz levha Talasli Imalat sayilir
+Const LEVHA_MIN_EN_ORANI As Double = 2       ' levha sayilmasi icin en >= oran x kalinlik (dolu kare cubuk -> Talasli)
+Const LEVHA_HATA_ORANI As Double = 0.02      ' levhada 2.5B disi yuz (pah, kademe, cep) toplam alanin en fazla bu kadari
+Const PROFIL_DOLULUK As Double = 0.65        ' profil: hacim / kutu hacmi bunun altinda (dolu cubuk / mil degil)
+Const PROFIL_BOYUNA_ALAN As Double = 0.65    ' profil: boyunca uzanan duvar yuzleri toplam alanin en az bu kadari
+Const PROFIL_BOY_KAPSAMA As Double = 0.9     ' duvar yuzu sayilmasi icin boyun en az bu kadarini kaplamali
+Const PROFIL_CIDAR_ORANI As Double = 0.14    ' ortalama cidar kalinligi / kesitin kucuk kenari (ince cidar sarti)
+Const PROFIL_MIN_BOY_MM As Double = 0        ' bundan kisa profil parcasi Talasli (ornek 100: kisa burc / ara parca)
+Const MAX_YUZ As Long = 3000                 ' bundan cok yuzlu parcada geometri incelenmez (hiz), Talasli
+' Dosya adinda bunlardan biri geciyorsa Hazir Alim (baglanti elemani vb.). ; ile ayir, bosluk onemli.
+Const HAZIR_ISIMLER As String = "din ;iso ;nut;somun;bolt;civata;c{i}vata;screw;vida;washer;rondela;rulman;bearing;yay ;spring;per{c}in;rivet"
+' Malzeme adinda bunlardan biri geciyorsa Hazir Alim (; ile ayir, {i}=noktasiz i)
+Const HAZIR_MALZEMELER As String = "bak{i}r;copper"
+' ==========================================
 
 Dim swApp As Object
 Dim fso As Object
@@ -68,6 +100,17 @@ Dim qtyCfg As Object         ' dosya adi|konfig (kucuk harf) -> adet
 Dim qtyTotal As Long
 Dim notInAsmCount As Long
 Dim notInAsmList As String
+
+' Ana montajda kullanilan (bastirilmamis) dosyalar - ONLYUSED ayari icin
+Dim usedFile As Object       ' dosya adi (kucuk harf) -> 1
+Dim haveUsed As Boolean
+Dim unusedSkip As Long
+Dim unusedList As String
+
+' Elle girilmis Hazir Alim korunan dosyalar (KEEPHAZIR ayari)
+Dim curKept As Boolean
+Dim keptHazir As Long
+Dim keptList As String
 
 ' ================= UYGULAMADAN CALISTIRMA (Montaj Editoru) =================
 ' Uygulama makroyu calistirmadan once %TEMP%\MontajEditor_is.txt is dosyasini yazar
@@ -115,23 +158,37 @@ Sub main()
 
     ' --- Ana montaj: adetler buna gore ---
     haveQty = False
+    haveUsed = False
     notInAsmCount = 0
     notInAsmList = ""
-    If OptOn("ADET") Then
+    unusedSkip = 0
+    unusedList = ""
+    keptHazir = 0
+    keptList = ""
+    If OptOn("ADET") Or OptOn("ONLYUSED") Then
         Dim asmPath As String
         asmPath = OptTxt("ASM")
         If Not fso.FileExists(asmPath) Or LCase(fso.GetExtensionName(asmPath)) <> "sldasm" Then
-            AppMsg TR("Ana montaj bulunamad{i}: ") & asmPath, vbExclamation, "Toplu Ozellik"
+            AppMsg TR("Ana montaj bulunamad{i}: ") & asmPath & vbCrLf & vbCrLf & _
+                   TR("Adet yazmak ya da kullan{i}lmayan par{c}alar{i} atlamak i{c}in ana montaj gerekli."), vbExclamation, "Toplu Ozellik"
             Exit Sub
         End If
         If Not CountQuantities(asmPath) Then Exit Sub
+        haveUsed = OptOn("ONLYUSED")
+        If Not OptOn("ADET") Then haveQty = False
     End If
 
     okCount = 0: skipCount = 0
     failList = "": missingList = ""
     cntLazer = 0: cntBukum = 0: cntTalasli = 0: cntHazir = 0: cntKaynakli = 0: cntMontaj = 0
     reportText = TR("Dosya") & vbTab & TR("Klas{o}r") & vbTab & P_TEMIN & vbTab & P_ADET & vbTab & TR("Durum") & vbCrLf
+
+    ' Hiz: islem boyunca belgeler gorunmez acilir (grafik cizilmez). Ne olursa olsun geri alinir.
+    BatchMode True
+    On Error GoTo batchFail
     ProcessFolder fso.GetFolder(folder)
+    On Error GoTo 0
+    BatchMode False
 
     Dim msg As String
     If dryRun Then msg = TR("DENEME MODU: hi{c}bir dosya de{g}i{s}tirilmedi ve kaydedilmedi.") & vbCrLf & vbCrLf
@@ -141,6 +198,8 @@ Sub main()
         msg = msg & okCount & TR(" dosya g{u}ncellendi.")
     End If
     If skipCount > 0 Then msg = msg & vbCrLf & skipCount & TR(" dosya atland{i} (STEP / Toolbox, ayar ekran{i}ndaki se{c}ime g{o}re)")
+    If unusedSkip > 0 Then msg = msg & vbCrLf & unusedSkip & TR(" dosyaya dokunulmad{i} (ana montajda kullan{i}lm{i}yor / bast{i}r{i}lm{i}{s}):") & vbCrLf & unusedList
+    If keptHazir > 0 Then msg = msg & vbCrLf & keptHazir & TR(" dosyada elle girilmi{s} ") & T_HAZIR & TR(" korundu:") & vbCrLf & keptList
     If OptOn("TEMIN") Then
         msg = msg & vbCrLf & vbCrLf & P_TEMIN & TR(" (yaz{i}lan):") & vbCrLf & _
               "  " & T_LAZER & ": " & cntLazer & vbCrLf & _
@@ -167,6 +226,22 @@ Sub main()
     End If
     AppMsg msg, vbInformation, "Toplu Ozellik"
     AppDone "ok", rp
+    Exit Sub
+batchFail:
+    Dim emsg As String
+    emsg = Err.Description
+    BatchMode False
+    AppMsg TR("Beklenmeyen hata, i{s}lem durduruldu: ") & emsg & vbCrLf & vbCrLf & _
+           okCount & TR(" dosya i{s}lenmi{s}ti."), vbCritical, "Toplu Ozellik"
+    AppDone "error"
+End Sub
+
+' Toplu islem modu: belgeler gorunmez acilir, SolidWorks tek komut gibi calisir (daha hizli)
+Sub BatchMode(onOff As Boolean)
+    On Error Resume Next
+    swApp.DocumentVisible Not onOff, swDocPART
+    swApp.DocumentVisible Not onOff, swDocASSEMBLY
+    swApp.CommandInProgress = onOff
 End Sub
 
 ' Uzun listeyi ekrana sigacak kadar kisaltir (tam liste raporda)
@@ -205,9 +280,10 @@ Sub InitDefaults()
     defs("TEMIN") = "1"
     defs("P_TEMIN") = "TeminSekli"
     defs("OVERWRITE") = "0"
+    defs("KEEPHAZIR") = "1"               ' elle girilmis Hazir Alim degerinin ustune yazma
     ' Temin Sekli
     defs("BUKUM") = "1"
-    defs("STEPHAZIR") = "1"
+    defs("PROFIL") = "hazir"              ' profil parcalar: hazir = Hazir Alim, kaynak = Kaynakli Imalat
     defs("V_MONTAJ") = "Montaj"
     defs("V_HAZIR") = TR("Haz{i}r Al{i}m")
     defs("V_KAYNAKLI") = TR("Kaynakl{i} {I}malat")
@@ -221,6 +297,7 @@ Sub InitDefaults()
     defs("P_ADET") = "Adet"
     defs("ADETCFG") = "1"
     defs("ADETZERO") = "1"
+    defs("ONLYUSED") = "1"                ' ana montajda kullanilmayan (bastirilmis) dosyalara dokunma
     ' Gelismis
     defs("DRYRUN") = "0"
     defs("REPORT") = "0"
@@ -384,14 +461,14 @@ Function ShowSettings() As Integer
     AddLn s, "function Pad($l, $t, $r, $b) { New-Object System.Windows.Forms.Padding($l, $t, $r, $b) }"
     AddLn s, "function Sec($fl, $t) { $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.ForeColor = $blue; $l.Font = $fH; $l.Margin = (Pad 0 12 0 4); $fl.Controls.Add($l) }"
     AddLn s, "function Desc($fl, $t) { $l = New-Object System.Windows.Forms.Label; $l.Text = ($t -replace '\|', [Environment]::NewLine); $l.AutoSize = $true; $l.MaximumSize = New-Object System.Drawing.Size(700, 0); $l.ForeColor = $gray; $l.Font = $fD; $l.Margin = (Pad 22 0 0 8); $fl.Controls.Add($l) }"
-    AddLn s, "function Chk($fl, $k, $t, $d) { $cb = New-Object System.Windows.Forms.CheckBox; $cb.Text = $t; $cb.AutoSize = $true; $cb.Font = $fB; $cb.Checked = ($S[$k] -eq '1'); $cb.Margin = (Pad 0 4 0 0); $fl.Controls.Add($cb); $C[$k] = $cb; if ($d) { Desc $fl $d } }"
+    AddLn s, "function Chk($fl, $k, $t, $d) { $cb = New-Object System.Windows.Forms.CheckBox; $cb.Text = $t; $cb.AutoSize = $true; $cb.Font = $fB; $cb.Checked = ($S[$k] -eq '1'); $cb.Margin = (Pad 0 4 0 0); $fl.Controls.Add($cb); $script:C[$k] = $cb; if ($d) { Desc $fl $d } }"
     AddLn s, "function Txt($fl, $k, $t, $d, $mode) { $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.Font = $fB; $l.Margin = (Pad 0 6 0 2); $fl.Controls.Add($l); $row = New-Object System.Windows.Forms.FlowLayoutPanel; $row.AutoSize = $true; $row.WrapContents = $false; $row.Margin = (Pad 0 0 0 2); $tb = New-Object System.Windows.Forms.TextBox; $tb.Text = $S[$k]; $tb.Width = 590; $tb.Margin = (Pad 2 2 6 2); $row.Controls.Add($tb); if ($mode) { $b = New-Object System.Windows.Forms.Button; $b.Text = 'G{o}zat...'; $b.Width = 92; $b.Height = 26; $b.Tag = @{ tb = $tb; mode = $mode }; $b.Add_Click({ Browse $this.Tag.tb $this.Tag.mode }); $row.Controls.Add($b) }; $fl.Controls.Add($row); $C[$k] = $tb; if ($d) { Desc $fl $d } }"
     AddLn s, "function Radio($fl, $k, $t, $opts, $d) { $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.Font = $fB; $l.Margin = (Pad 0 8 0 2); $fl.Controls.Add($l); $row = New-Object System.Windows.Forms.FlowLayoutPanel; $row.AutoSize = $true; $row.WrapContents = $false; $R[$k] = @(); foreach ($o in $opts) { $rb = New-Object System.Windows.Forms.RadioButton; $rb.Text = $o[1]; $rb.Tag = $o[0]; $rb.AutoSize = $true; $rb.Margin = (Pad 6 2 18 0); $rb.Checked = ($S[$k] -eq $o[0]); $row.Controls.Add($rb); $R[$k] += $rb }; if (-not ($R[$k] | Where-Object { $_.Checked })) { $R[$k][0].Checked = $true }; $fl.Controls.Add($row); if ($d) { Desc $fl $d } }"
     AddLn s, "function Browse($tb, $mode) { if ($mode -eq 'folder') { $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Klas{o}r se{c}'; if ($tb.Text -and (Test-Path -LiteralPath $tb.Text)) { $d.SelectedPath = $tb.Text }; if ($d.ShowDialog($f) -eq 'OK') { $tb.Text = $d.SelectedPath } } else { $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'SOLIDWORKS montaj (*.sldasm)|*.sldasm'; $p = $C['FOLDER'].Text; if ($p -and (Test-Path -LiteralPath $p)) { $d.InitialDirectory = $p }; if ($d.ShowDialog($f) -eq 'OK') { $tb.Text = $d.FileName } } }"
-    AddLn s, "function GetVal($k) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { if ($rb.Checked) { return [string]$rb.Tag } }; return '' }; $cb = $C[$k]; if ($null -eq $cb) { return [string]$S[$k] }; if ($cb -is [System.Windows.Forms.CheckBox]) { return [string][int]$cb.Checked }; return $cb.Text.Trim().Trim([char]34) }"
-    AddLn s, "function SetVal($k, $v) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { $rb.Checked = ([string]$rb.Tag -eq $v) }; return }; $cb = $C[$k]; if ($null -eq $cb) { return }; if ($cb -is [System.Windows.Forms.CheckBox]) { $cb.Checked = ($v -eq '1') } else { $cb.Text = $v } }"
+    AddLn s, "function GetVal($k) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { if ($rb.Checked) { return [string]$rb.Tag } }; return '' }; $ctl = $script:C[$k]; if ($null -eq $ctl) { return [string]$S[$k] }; if ($ctl -is [System.Windows.Forms.CheckBox]) { return [string][int]$ctl.Checked }; return $ctl.Text.Trim().Trim([char]34) }"
+    AddLn s, "function SetVal($k, $v) { if ($R.ContainsKey($k)) { foreach ($rb in $R[$k]) { $rb.Checked = ([string]$rb.Tag -eq $v) }; return }; $ctl = $script:C[$k]; if ($null -eq $ctl) { return }; if ($ctl -is [System.Windows.Forms.CheckBox]) { $ctl.Checked = ($v -eq '1') } else { $ctl.Text = $v } }"
     AddLn s, "function Warn($m) { [void][System.Windows.Forms.MessageBox]::Show($f, $m, 'Toplu {O}zellik', 'OK', 'Warning') }"
-    AddLn s, "function Sync { $C['OVERWRITE'].Enabled = $C['TEMIN'].Checked; $C['P_TEMIN'].Enabled = $C['TEMIN'].Checked; $C['P_MALZEME'].Enabled = $C['MALZEME'].Checked; $C['P_AGIRLIK'].Enabled = $C['AGIRLIK'].Checked; foreach ($k in 'ASM', 'P_ADET', 'ADETCFG') { $C[$k].Enabled = $C['ADET'].Checked }; $C['ADETZERO'].Enabled = ($C['ADET'].Checked -and $C['ADETCFG'].Checked); $C['SKIPDIRS'].Enabled = $C['SUBFOLDERS'].Checked }"
+    AddLn s, "function Sync { $C['OVERWRITE'].Enabled = $C['TEMIN'].Checked; $C['P_TEMIN'].Enabled = $C['TEMIN'].Checked; $C['P_MALZEME'].Enabled = $C['MALZEME'].Checked; $C['P_AGIRLIK'].Enabled = $C['AGIRLIK'].Checked; foreach ($k in 'P_ADET', 'ADETCFG') { $C[$k].Enabled = $C['ADET'].Checked }; $C['ASM'].Enabled = ($C['ADET'].Checked -or $C['ONLYUSED'].Checked);$C['ADETZERO'].Enabled = ($C['ADET'].Checked -and $C['ADETCFG'].Checked); $C['SKIPDIRS'].Enabled = $C['SUBFOLDERS'].Checked }"
 
     ' --- Form, baslik, alt bar ---
     AddLn s, "$f = New-Object System.Windows.Forms.Form"
@@ -438,27 +515,29 @@ Function ShowSettings() As Integer
     AddLn s, "Chk $p 'TEMIN' 'Temin{S}ekli yaz' 'Par{c}an{i}n nas{i}l tasarland{i}{g}{i}na bak{i}larak otomatik se{c}ilir (Temin {S}ekli sekmesine bak).'"
     AddLn s, "Txt $p 'P_TEMIN' 'Temin{S}ekli {o}zellik ad{i}' ''"
     AddLn s, "Chk $p 'OVERWRITE' 'Dolu Temin{S}ekli de{g}erlerinin de {u}st{u}ne yaz' 'Kapal{i}ysa sadece bo{s} olanlara yaz{i}l{i}r; elle girdi{g}in de{g}erler korunur.'"
+    AddLn s, "Chk $p 'KEEPHAZIR' 'Elle girilmi{s} Haz{i}r Al{i}m de{g}erlerini koru' 'Par{c}ada Temin{S}ekli zaten Haz{i}r Al{i}m ise {u}st{u}ne yaz{i}lmaz (ak{u}, motor, U-c{i}vata gibi geometriden anla{s}{i}lamayan sat{i}n alma par{c}alar{i}). Sonu{c} ekran{i}nda listelenir.'"
 
     ' --- Sekme 3: Temin Sekli ---
     AddLn s, "$p = NewTab 'Temin {S}ekli'"
     AddLn s, "Sec $p 'Karar s{i}ras{i}'"
-    AddLn s, "Desc $p 'Yukar{i}dan a{s}a{g}{i}ya ilk uyan kural ge{c}erli olur:|1. Montaj dosyas{i} {>} Montaj|2. Toolbox par{c}as{i} ya da tedarik{c}i {o}zelli{g}i var {>} Haz{i}r Al{i}m|3. Kaynakl{i} yap{i} (weldment, structural member) {>} Kaynakl{i} {I}malat|4. Sac metal, en az bir b{u}k{u}m var (lazer + b{u}k{u}m dahil) {>} B{u}k{u}m|5. Sac metal, hi{c} b{u}k{u}m yok (d{u}z levha) {>} Lazer Kesim|6. {I}{c}e aktar{i}lm{i}{s} g{o}vde (STEP / IGES) {>} Haz{i}r Al{i}m|7. Di{g}er t{u}m par{c}alar {>} Tala{s}l{i} {I}malat'"
+    AddLn s, "Desc $p 'Yukar{i}dan a{s}a{g}{i}ya ilk uyan kural ge{c}erli olur:|1. Montaj dosyas{i} {>} Montaj|2. Toolbox par{c}as{i} ya da tedarik{c}i {o}zelli{g}i var {>} Haz{i}r Al{i}m|3. {I}{c}e aktar{i}lm{i}{s} g{o}vde (STEP / IGES) {>} Haz{i}r Al{i}m (her zaman)|   Malzemesi bak{i}r olan par{c}alar {>} Haz{i}r Al{i}m|4. Weldment: tek g{o}vdeli profil (IPE, NPU, kutu) {>} a{s}a{g}{i}daki Profil se{c}imi, birden fazla g{o}vde {>} Kaynakl{i} {I}malat|5. Sac metal, en az bir b{u}k{u}m var (lazer + b{u}k{u}m dahil) {>} B{u}k{u}m|6. Sac metal, hi{c} b{u}k{u}m yok {>} Lazer Kesim|7. Sac metal de{g}il ama geometrisi d{u}z levha (sabit kal{i}nl{i}k, kenarlar dik) {>} Lazer Kesim|8. Profil / boru boy kesimi (kutu, boru, IPE, NPU, k{o}{s}ebent) {>} a{s}a{g}{i}daki Profil se{c}imi|9. Di{g}er t{u}m par{c}alar (pah, kademe, tornalama, cep) {>} Tala{s}l{i} {I}malat'"
     AddLn s, "Chk $p 'BUKUM' 'B{u}k{u}ml{u} sac{i} ayr{i} i{s}aretle (B{u}k{u}m)' 'Kapal{i}ysa b{u}k{u}ml{u} ya da d{u}z, t{u}m sac metal par{c}alar Lazer Kesim olur.'"
-    AddLn s, "Chk $p 'STEPHAZIR' '{I}{c}e aktar{i}lm{i}{s} (STEP / IGES) par{c}alar{i} Haz{i}r Al{i}m say' 'Kapal{i}ysa bu par{c}alar Tala{s}l{i} {I}malat olur (kendi tasar{i}m{i}n{i} STEP olarak ald{i}{g}{i}n par{c}alar i{c}in).'"
+    AddLn s, "Radio $p 'PROFIL' 'Profil par{c}alar (IPE, NPU, k{o}{s}ebent, kutu profil, boru)' @(@('hazir', 'Haz{i}r Al{i}m'), @('kaynak', 'Kaynakl{i} {I}malat')) 'Tek g{o}vdeli weldment profilleri (structural member) ve Extrude ile {c}izilmi{s} profil / boru boy kesimleri. Projeye g{o}re se{c}: profiller haz{i}r al{i}n{i}yorsa Haz{i}r Al{i}m, kaynak at{o}lyesine gidiyorsa Kaynakl{i} {I}malat. Birden fazla g{o}vdeli kaynakl{i} yap{i}lar her zaman Kaynakl{i} {I}malat olur.'"
     AddLn s, "Sec $p 'Yaz{i}lacak de{g}erler'"
     AddLn s, "Desc $p 'PDM kart{i}ndaki a{c}{i}l{i}r listeyle birebir ayn{i} olmal{i} (b{u}y{u}k / k{u}{c}{u}k harf ve T{u}rk{c}e karakterler dahil). Bo{s} b{i}rak{i}l{i}rsa varsay{i}lan yaz{i}l{i}r.'"
     AddLn s, "Txt $p 'V_MONTAJ' 'Montaj dosyalar{i}' ''"
-    AddLn s, "Txt $p 'V_HAZIR' 'Haz{i}r al{i}m (Toolbox, tedarik{c}i, STEP)' ''"
+    AddLn s, "Txt $p 'V_HAZIR' 'Haz{i}r al{i}m (Toolbox, tedarik{c}i, STEP, profil, bak{i}r)' ''"
     AddLn s, "Txt $p 'V_KAYNAKLI' 'Kaynakl{i} imalat' ''"
     AddLn s, "Txt $p 'V_BUKUM' 'B{u}k{u}ml{u} sac' ''"
-    AddLn s, "Txt $p 'V_LAZER' 'D{u}z sac (lazer kesim)' ''"
+    AddLn s, "Txt $p 'V_LAZER' 'D{u}z sac / levha (lazer kesim)' ''"
     AddLn s, "Txt $p 'V_TALASLI' 'Di{g}er par{c}alar (tala{s}l{i} imalat)' ''"
     AddLn s, "Txt $p 'VENDOR' 'Tedarik{c}i {o}zellikleri' 'Par{c}ada bu adlardan biri custom {o}zellik olarak varsa par{c}a Haz{i}r Al{i}m say{i}l{i}r (3Dfindit / CADENAS ve tedarik{c}i dosyalar{i}). Noktal{i} virg{u}lle ay{i}r.'"
 
     ' --- Sekme 4: Adet ---
-    AddLn s, "$p = NewTab 'Adet'"
+    AddLn s, "$p = NewTab 'Ana montaj / Adet'"
     AddLn s, "Chk $p 'ADET' 'Adet yaz' 'Her par{c}an{i}n ana montajda ka{c} kez kullan{i}ld{i}{g}{i} yaz{i}l{i}r (alt montajlar dahil). Bast{i}r{i}lm{i}{s} (suppressed), BOM d{i}{s}{i} b{i}rak{i}lan, zarf (envelope) ve sanal bile{s}enler say{i}lmaz.'"
     AddLn s, "Txt $p 'ASM' 'Ana montaj (.SLDASM)' 'Projenin en {u}st montaj{i}. SolidWorks te a{c}{i}k belge montajsa otomatik gelir.' 'file'"
+    AddLn s, "Chk $p 'ONLYUSED' 'Ana montajda kullan{i}lmayan par{c}alara dokunma' 'Klas{o}rde olup ana montajda hi{c} kullan{i}lmayan ya da sadece bast{i}r{i}lm{i}{s} (suppressed) olarak duran dosyalar a{c}{i}lmaz; Malzeme, A{g}{i}rl{i}k, Temin{S}ekli, Adet hi{c}biri yaz{i}lmaz. Raporda ve sonu{c} ekran{i}nda listelenir. Bu se{c}enek i{c}in ana montaj gerekli (Adet yaz kapal{i} olsa bile).'"
     AddLn s, "Txt $p 'P_ADET' 'Adet {o}zellik ad{i}' ''"
     AddLn s, "Chk $p 'ADETCFG' 'Her konfig{u}rasyona kendi adedini yaz' 'Kapal{i}ysa t{u}m konfig{u}rasyonlara toplam adet yaz{i}l{i}r. Custom sekmesine her zaman toplam yaz{i}l{i}r.'"
     AddLn s, "Chk $p 'ADETZERO' 'Montajda kullan{i}lmayan konfig{u}rasyonlara 0 yaz' 'Kapal{i}ysa kullan{i}lmayan konfig{u}rasyonlar{i}n Adet de{g}erine dokunulmaz.'"
@@ -473,7 +552,7 @@ Function ShowSettings() As Integer
     AddLn s, "Desc $p 'PDM kasas{i}ndaki dosyalar {o}nce check-out edilmeli; salt okunur dosyalar kaydedilemez ve sonda listelenir.|Her yaz{i}m geri okunarak do{g}rulan{i}r.|SolidWorks te zaten a{c}{i}k olan belgeler i{s}lemden sonra a{c}{i}k kal{i}r.'"
 
     ' --- Dugmeler ---
-    AddLn s, "foreach ($k in 'TEMIN', 'MALZEME', 'AGIRLIK', 'ADET', 'ADETCFG', 'SUBFOLDERS') { $C[$k].Add_CheckedChanged({ Sync }) }"
+    AddLn s, "foreach ($k in 'TEMIN', 'MALZEME', 'AGIRLIK', 'ADET', 'ADETCFG', 'SUBFOLDERS', 'ONLYUSED') { $C[$k].Add_CheckedChanged({ Sync }) }"
     AddLn s, "Sync"
     AddLn s, "$bDef.Add_Click({ if ([System.Windows.Forms.MessageBox]::Show($f, 'T{u}m ayarlar varsay{i}lana d{o}ns{u}n m{u}? Klas{o}r ve ana montaj korunur.', 'Toplu {O}zellik', 'YesNo', 'Question') -eq 'Yes') { foreach ($k in @($D.Keys)) { if ($k -ne 'FOLDER' -and $k -ne 'ASM') { SetVal $k $D[$k] } }; Sync } })"
     AddLn s, "$bOk.Add_Click({"
@@ -482,7 +561,7 @@ Function ShowSettings() As Integer
     AddLn s, "  if ((GetVal 'PARTS') -ne '1' -and (GetVal 'ASMFILES') -ne '1') { $tabs.SelectedIndex = 0; Warn 'Par{c}a ya da montajdan en az biri se{c}ili olmal{i}.'; return }"
     AddLn s, "  if (@('TEMIN', 'MALZEME', 'AGIRLIK', 'ADET' | Where-Object { (GetVal $_) -eq '1' }).Count -eq 0) { $tabs.SelectedIndex = 1; Warn 'Yaz{i}lacak bir {s}ey se{c}ilmedi.'; return }"
     AddLn s, "  if ((GetVal 'CUSTOM') -ne '1' -and (GetVal 'CFGMODE') -eq 'none') { $tabs.SelectedIndex = 1; Warn 'Custom da Configuration Properties de kapal{i}; hi{c}bir yere yaz{i}lmaz.'; return }"
-    AddLn s, "  if ((GetVal 'ADET') -eq '1') { $a = GetVal 'ASM'; if (-not $a -or -not $a.ToLower().EndsWith('.sldasm') -or -not (Test-Path -LiteralPath $a -PathType Leaf)) { $tabs.SelectedIndex = 3; Warn 'Adet i{c}in ana montaj (.SLDASM) bulunamad{i}. Adet sekmesinden se{c} ya da Adet yaz kutusunu kapat.'; return } }"
+    AddLn s, "  if ((GetVal 'ADET') -eq '1' -or (GetVal 'ONLYUSED') -eq '1') { $a = GetVal 'ASM'; if (-not $a -or -not $a.ToLower().EndsWith('.sldasm') -or -not (Test-Path -LiteralPath $a -PathType Leaf)) { $tabs.SelectedIndex = 3; Warn 'Ana montaj (.SLDASM) bulunamad{i}. Adet sekmesinden se{c}; ya da Adet yaz ve Kullan{i}lmayan par{c}alara dokunma kutular{i}n{i} kapat.'; return } }"
     AddLn s, "  $l = @('OK=1'); foreach ($k in @($S.Keys)) { $l += ($k + '=' + (GetVal $k)) }"
     AddLn s, "  [IO.File]::WriteAllText($out, ($l -join [Environment]::NewLine), [Text.Encoding]::Unicode)"
     AddLn s, "  $f.Close()"
@@ -552,19 +631,19 @@ End Function
 Function OldPrompts() As Boolean
     OldPrompts = False
     Dim folder As String
-    folder = AppText(TR("Klas{o}r yolu (alt klas{o}rler dahil):"), "Toplu Ozellik", opt("FOLDER"), "FOLDER")
+    folder = InputBox(TR("Klas{o}r yolu (alt klas{o}rler dahil):"), "Toplu Ozellik", opt("FOLDER"))
     folder = Trim(Replace(folder, Chr(34), ""))
     If folder = "" Then Exit Function
     opt("FOLDER") = folder
 
-    Dim cfgAns As VbMsgBoxResult
+    Dim cfgAns As Long
     cfgAns = AppMsg(TR("Configuration Properties hangi konfig{u}rasyonlara yaz{i}ls{i}n?") & vbCrLf & vbCrLf & _
                     TR("Evet  = T{u}m konfig{u}rasyonlar") & vbCrLf & _
                     TR("Hay{i}r = Sadece aktif konfig{u}rasyon"), vbYesNoCancel, "Toplu Ozellik")
     If cfgAns = vbCancel Then Exit Function
     If cfgAns = vbYes Then opt("CFGMODE") = "all" Else opt("CFGMODE") = "active"
 
-    Dim owAns As VbMsgBoxResult
+    Dim owAns As Long
     owAns = AppMsg(TR("Dolu olan Temin{S}ekli de{g}erlerinin de {U}ST{U}NE yaz{i}ls{i}n m{i}?") & vbCrLf & vbCrLf & _
                    TR("Evet  = Hepsini otomatik de{g}erle de{g}i{s}tir") & vbCrLf & _
                    TR("Hay{i}r = Sadece bo{s} olanlara yaz"), vbYesNoCancel, "Toplu Ozellik")
@@ -578,6 +657,7 @@ Function OldPrompts() As Boolean
                        TR("Bo{s} b{i}rak{i}rsan Adet yaz{i}lmaz."), "Toplu Ozellik", opt("ASM"))
     opt("ASM") = Trim(Replace(asmPath, Chr(34), ""))
     If opt("ASM") = "" Then opt("ADET") = "0" Else opt("ADET") = "1"
+    If opt("ASM") = "" Then opt("ONLYUSED") = "0"
     OldPrompts = True
 End Function
 
@@ -619,6 +699,23 @@ End Function
 Sub ProcessFile(path As String, fileName As String, docType As Long)
     Dim errs As Long, warns As Long, doc As Object, wasOpen As Boolean, dirPath As String
     dirPath = fso.GetParentFolderName(path)
+
+    ' --- Ana montajda kullanilmayan (ya da sadece bastirilmis) dosya: hic acilmaz, dokunulmaz ---
+    If haveUsed Then
+        If Not usedFile.Exists(LCase(fileName)) Then
+            unusedSkip = unusedSkip + 1
+            If unusedSkip <= 10 Then
+                unusedList = unusedList & "  " & fileName & vbCrLf
+            ElseIf unusedSkip = 11 Then
+                unusedList = unusedList & "  ..." & vbCrLf
+            End If
+            AddReport fileName, dirPath, "", "", TR("dokunulmad{i} (ana montajda kullan{i}lm{i}yor / bast{i}r{i}lm{i}{s})")
+            Exit Sub
+        End If
+    End If
+
+    ' Kararlilik: bu dosyada hata olursa dosya listelenir, kapatilir ve sonraki dosyaya gecilir
+    On Error GoTo fileFail
     wasOpen = Not (swApp.GetOpenDocumentByName(path) Is Nothing)
     Set doc = swApp.OpenDoc6(path, docType, swOpenDocOptions_Silent, "", errs, warns)
     If doc Is Nothing Then
@@ -652,6 +749,7 @@ Sub ProcessFile(path As String, fileName As String, docType As Long)
     Dim cpm As Object, cfgs As Variant, i As Long, cpmC As Object
 
     ' --- Custom sekmesi ---
+    curKept = False
     Set cpm = doc.Extension.CustomPropertyManager("")
     If OptOn("CUSTOM") Then WriteProps cpm, "", fileName, temin, isAsm, writeErr, teminWritten
 
@@ -668,6 +766,15 @@ Sub ProcessFile(path As String, fileName As String, docType As Long)
         Next
     End If
     If teminWritten Then CountTemin temin
+    If curKept Then
+        keptHazir = keptHazir + 1
+        If keptHazir <= 10 Then
+            keptList = keptList & "  " & fileName & TR(" (tespit: ") & temin & ")" & vbCrLf
+        ElseIf keptHazir = 11 Then
+            keptList = keptList & "  ..." & vbCrLf
+        End If
+        temin = T_HAZIR & TR(" (korundu)")
+    End If
 
     ' --- Adet: ana montajdaki kullanim sayisi ---
     Dim qtyText As String
@@ -680,7 +787,7 @@ Sub ProcessFile(path As String, fileName As String, docType As Long)
         Exit Sub
     End If
 
-    If OptOn("REBUILD") Then doc.ForceRebuild3 False
+    If OptOn("REBUILD") Then doc.EditRebuild3     ' sadece guncel olmayan ozellikler (ForceRebuild'den hizli)
 
     ' --- Kontrol: malzeme ve degerler dolu mu? (sadece rapor, malzeme atanmaz) ---
     If OptOn("CUSTOM") Then
@@ -721,6 +828,16 @@ Sub ProcessFile(path As String, fileName As String, docType As Long)
     End If
     AddReport fileName, dirPath, temin, qtyText, status
     If Not wasOpen Then swApp.CloseDoc doc.GetTitle
+    Exit Sub
+fileFail:
+    Dim fmsg As String
+    fmsg = Err.Description
+    On Error Resume Next
+    failList = failList & fileName & TR(" (hata: ") & fmsg & ")" & vbCrLf
+    AddReport fileName, dirPath, temin, "", TR("HATA: ") & fmsg
+    If Not doc Is Nothing Then
+        If Not wasOpen Then swApp.CloseDoc doc.GetTitle
+    End If
 End Sub
 
 Sub AddReport(fileName As String, dirPath As String, temin As String, qty As String, status As String)
@@ -806,8 +923,10 @@ Function CountQuantities(asmPath As String) As Boolean
     CountQuantities = False
     Set qtyFile = CreateObject("Scripting.Dictionary")
     Set qtyCfg = CreateObject("Scripting.Dictionary")
+    Set usedFile = CreateObject("Scripting.Dictionary")
     qtyTotal = 0
     mainAsmName = fso.GetFileName(asmPath)
+    usedFile(LCase(mainAsmName)) = 1
 
     wasOpen = Not (swApp.GetOpenDocumentByName(asmPath) Is Nothing)
     Set asm = swApp.OpenDoc6(asmPath, swDocASSEMBLY, swOpenDocOptions_Silent, "", errs, warns)
@@ -822,6 +941,13 @@ Function CountQuantities(asmPath As String) As Boolean
         For i = 0 To UBound(comps)
             Set c = Nothing
             Set c = comps(i)
+            If Not c Is Nothing Then
+                ' Kullaniliyor mu? (kendisi ve ust montajlari bastirilmamis; BOM disi / zarf da kullanilmis sayilir)
+                If NotSuppressedChain(c) Then
+                    fk = LCase(fso.GetFileName(c.GetPathName))
+                    If fk <> "" Then usedFile(fk) = 1
+                End If
+            End If
             If c Is Nothing Then
             ElseIf CountsInBom(c) Then
                 fk = LCase(fso.GetFileName(c.GetPathName))
@@ -845,6 +971,26 @@ Function CountQuantities(asmPath As String) As Boolean
     haveQty = True
     CountQuantities = True
 End Function
+' Bilesen ve tum ust montajlari bastirilmamis mi?
+Function NotSuppressedChain(c As Object) As Boolean
+    Dim p As Object, q As Object, depth As Long, b As Boolean
+    NotSuppressedChain = False
+    On Error Resume Next
+    b = False: b = c.IsSuppressed
+    If b Then Exit Function
+    Set p = Nothing
+    Set p = c.GetParent
+    Do While Not p Is Nothing And depth < 50
+        b = False: b = p.IsSuppressed
+        If b Then Exit Function
+        Set q = Nothing
+        Set q = p.GetParent
+        Set p = q
+        depth = depth + 1
+    Loop
+    NotSuppressedChain = True
+End Function
+
 ' Bilesen (ve ust montajlari) BOM'a girer mi? Bastirilmis / BOM'dan haric / zarf / sanal -> hayir
 Function CountsInBom(c As Object) As Boolean
     Dim p As Object, depth As Long
@@ -898,7 +1044,16 @@ Sub WriteProps(cpm As Object, cfg As String, fileName As String, temin As String
         If Not SetText(cpm, P_AGIRLIK, """SW-Mass" & link & """") Then writeErr = writeErr & " " & P_AGIRLIK & Tag(cfg)
     End If
     If Not OptOn("TEMIN") Then Exit Sub
-    If OptOn("OVERWRITE") Or Trim(PropValue(cpm, P_TEMIN, False)) = "" Then
+    Dim curT As String
+    curT = Trim(PropValue(cpm, P_TEMIN, False))
+    ' Elle girilmis Hazir Alim korunur (geometriden anlasilamayan satin alma parcalari: aku, motor, U-civata...)
+    If curT <> "" And OptOn("KEEPHAZIR") Then
+        If SameValue(curT, T_HAZIR) And Not SameValue(temin, T_HAZIR) Then
+            curKept = True
+            Exit Sub
+        End If
+    End If
+    If OptOn("OVERWRITE") Or curT = "" Then
         If SetText(cpm, P_TEMIN, temin) Then
             teminWritten = True
         Else
@@ -928,12 +1083,13 @@ Function DetectTemin(doc As Object, isAsm As Boolean) As String
     End If
 
     ' Agacta hangi tasarim yontemi kullanilmis?
-    Dim hasWeld As Boolean, hasSheet As Boolean, hasImport As Boolean, hasBend As Boolean
+    Dim hasWeld As Boolean, hasSheet As Boolean, hasImport As Boolean, hasBend As Boolean, hasMember As Boolean
     Dim feat As Object, t As String
     Set feat = doc.FirstFeature
     Do While Not feat Is Nothing
         t = LCase(feat.GetTypeName2)
         If InStr(t, "weld") > 0 Then hasWeld = True
+        If t = "weldmemberfeat" Then hasMember = True
         If t = "sheetmetal" Or t = "smbaseflange" Or t = "flatpattern" Then hasSheet = True
         If t = "basebody" Or InStr(t, "import") > 0 Then hasImport = True
         If Not hasBend Then
@@ -946,16 +1102,281 @@ Function DetectTemin(doc As Object, isAsm As Boolean) As String
         Set feat = feat.GetNextFeature
     Loop
 
-    curIsImport = hasImport And Not hasWeld And Not hasSheet And Not hasBend
-    If hasWeld Then
-        DetectTemin = T_KAYNAKLI
+    ' STEP / IGES'ten ice aktarilan parcalar her zaman Hazir Alim
+    curIsImport = hasImport
+    If hasImport Then
+        DetectTemin = T_HAZIR
+    ElseIf IsPurchasedName(doc) Then
+        DetectTemin = T_HAZIR                ' civata, somun, rulman, yay... (dosya adindan)
+    ElseIf IsPurchasedMaterial(doc) Then
+        DetectTemin = T_HAZIR                ' bakir kablo / bara vb.
+    ElseIf hasWeld And hasMember And SolidBodyCount(doc) = 1 Then
+        DetectTemin = ProfilTemin()          ' tek structural member (IPE, NPU, kutu...)
+    ElseIf hasWeld And SolidBodyCount(doc) > 1 Then
+        DetectTemin = T_KAYNAKLI             ' birden fazla govde birbirine kaynakli
     ElseIf hasSheet Or hasBend Then
         If hasBend And OptOn("BUKUM") Then DetectTemin = T_BUKUM Else DetectTemin = T_LAZER
-    ElseIf hasImport Then
-        If OptOn("STEPHAZIR") Then DetectTemin = T_HAZIR Else DetectTemin = T_TALASLI
     Else
-        DetectTemin = T_TALASLI
+        Select Case GeoKind(doc)
+            Case 1: DetectTemin = T_LAZER    ' duz levha
+            Case 2: DetectTemin = ProfilTemin()   ' profil / boru boy kesimi
+            Case Else: DetectTemin = T_TALASLI
+        End Select
     End If
+End Function
+
+' Profil parcalar icin ayar ekranindaki secim (Temin Sekli sekmesi)
+Function ProfilTemin() As String
+    If LCase(OptTxt("PROFIL")) = "kaynak" Then ProfilTemin = T_KAYNAKLI Else ProfilTemin = T_HAZIR
+End Function
+
+Function SolidBodyCount(doc As Object) As Long
+    Dim b As Variant
+    SolidBodyCount = 0
+    On Error Resume Next
+    b = doc.GetBodies2(0, True)
+    If IsArray(b) Then SolidBodyCount = UBound(b) + 1
+End Function
+
+' Dosya adinda HAZIR_ISIMLER kelimelerinden biri geciyorsa Hazir Alim
+Function IsPurchasedName(doc As Object) As Boolean
+    IsPurchasedName = False
+    On Error Resume Next
+    Dim nm As String, w As Variant, i As Long, k As String
+    nm = " " & LCase(fso.GetBaseName(doc.GetPathName)) & " "
+    w = Split(LCase(TR(HAZIR_ISIMLER)), ";")
+    For i = 0 To UBound(w)
+        k = w(i)
+        If Trim(k) <> "" Then
+            If InStr(nm, k) > 0 Then
+                IsPurchasedName = True
+                Exit Function
+            End If
+        End If
+    Next
+End Function
+
+' Malzemesi HAZIR_MALZEMELER listesinde olan parca (ornek: bakir) Hazir Alim
+Function IsPurchasedMaterial(doc As Object) As Boolean
+    IsPurchasedMaterial = False
+    On Error Resume Next
+    Dim mat As String, db As String, w As Variant, i As Long, k As String
+    mat = LCase(doc.GetMaterialPropertyName2(doc.GetActiveConfiguration.Name, db))
+    If mat = "" Then Exit Function
+    w = Split(LCase(TR(HAZIR_MALZEMELER)), ";")
+    For i = 0 To UBound(w)
+        k = Trim(w(i))
+        If k <> "" Then
+            If InStr(mat, k) > 0 Then
+                IsPurchasedMaterial = True
+                Exit Function
+            End If
+        End If
+    Next
+End Function
+
+' ---------- Geometriye gore tur tespiti ----------
+' Donus: 1 = duz levha (Lazer Kesim), 2 = profil / boru boy kesimi (Profil ayari), 0 = diger (Talasli)
+' Olculer govdenin kesin uc noktalarindan alinir (GetExtremePoint), hizli kutu (GetBodyBox) sadece yedek.
+' Duz levha: en ince eksen kalinlik; o eksene dik yuzler iki uc seviyede, diger yuzler kalinliga
+'   paralel (2.5B). Kucuk pah / kademe / cep toplam alanin LEVHA_HATA_ORANI kadari olabilir.
+'   Havsa / matkap ucu konileri kalinlik eksenine paralelse serbest.
+' Profil: uc eksenden duvar alani en buyuk olani profil ekseni secilir. Ince cidarli (ortalama cidar
+'   2 x hacim / yuzey alani, kesitin PROFIL_CIDAR_ORANI kadarindan ince), doluluk < PROFIL_DOLULUK ve
+'   yuzey alaninin PROFIL_BOYUNA_ALAN kadari neredeyse tum boy boyunca uzanan duvarlar.
+'   Uctaki tirnak / centik, duvara acilan delik / kanal, gonye kesim, kisa profil parcasi profil
+'   olmasini bozmaz. Kademeli mil, dolu cubuk, islenmis blok bu teste uymaz.
+' Model eksenleri kullanilir; eksenlere egik modellenmis parca Talasli kalir.
+Function GeoKind(doc As Object) As Long
+    GeoKind = 0
+    On Error GoTo fail
+    Dim bodies As Variant, i As Long, k As Long, b As Variant, nf As Long, v As Double
+    Dim bb(5) As Double, ext(2) As Double, vol As Double, mp As Variant
+    bodies = doc.GetBodies2(0, True)     ' 0 = swSolidBody
+    If Not IsArray(bodies) Then Exit Function
+    For i = 0 To UBound(bodies)
+        b = bodies(i).GetBodyBox                ' yedek (kesin nokta alinamazsa)
+        For k = 0 To 2
+            If BodyExtent(bodies(i), k, -1#, v) Then b(k) = v
+            If BodyExtent(bodies(i), k, 1#, v) Then b(k + 3) = v
+        Next
+        If i = 0 Then
+            For k = 0 To 5: bb(k) = b(k): Next
+        Else
+            For k = 0 To 2
+                If b(k) < bb(k) Then bb(k) = b(k)
+                If b(k + 3) > bb(k + 3) Then bb(k + 3) = b(k + 3)
+            Next
+        End If
+        mp = bodies(i).GetMassProperties(1#)
+        If IsArray(mp) Then vol = vol + mp(3)
+        nf = nf + bodies(i).GetFaceCount
+    Next
+    If nf > MAX_YUZ Then Exit Function          ' cok karmasik (dis, desen): incelenmez, Talasli
+    Dim aMin As Long, aMax As Long, aMid As Long
+    For k = 0 To 2: ext(k) = (bb(k + 3) - bb(k)) * 1000#: Next
+    aMin = 0: aMax = 0
+    For k = 1 To 2
+        If ext(k) < ext(aMin) Then aMin = k
+        If ext(k) > ext(aMax) Then aMax = k
+    Next
+    If aMin = aMax Then Exit Function
+    aMid = 3 - aMin - aMax
+    If ext(aMin) <= 0 Then Exit Function
+
+    ' 1) Duz levha
+    If ext(aMin) <= LAZER_MAX_KALINLIK_MM + 0.01 And ext(aMid) >= LEVHA_MIN_EN_ORANI * ext(aMin) Then
+        If PlateOk(bodies, aMin) Then
+            GeoKind = 1
+            Exit Function
+        End If
+    End If
+
+    ' 2) Profil / boru boy kesimi
+    Dim fill As Double, ax As Long, ratio As Double, tot As Double, wall As Double, cmin As Double
+    fill = (vol * 1E+9) / (ext(0) * ext(1) * ext(2))
+    If fill >= PROFIL_DOLULUK Then Exit Function
+    ax = ProfileAxis(bodies, bb, ratio, tot)
+    If ax < 0 Or tot <= 0 Then Exit Function
+    If ratio < PROFIL_BOYUNA_ALAN Then Exit Function
+    If ext(ax) < PROFIL_MIN_BOY_MM Then Exit Function
+    wall = 2# * vol / tot * 1000#                ' ortalama cidar kalinligi (mm)
+    cmin = 1E+30
+    For k = 0 To 2
+        If k <> ax And ext(k) < cmin Then cmin = ext(k)
+    Next
+    If ext(ax) < cmin Then Exit Function         ' boy kesitin kucuk kenarindan kisa: blok / pul, profil degil
+    If wall / cmin <= PROFIL_CIDAR_ORANI Then GeoKind = 2
+    Exit Function
+fail:
+    GeoKind = 0
+End Function
+
+' Govdenin ax eksenindeki kesin uc noktasi (sgn = -1 alt, +1 ust), metre
+Function BodyExtent(body As Variant, ax As Long, sgn As Double, v As Double) As Boolean
+    BodyExtent = False
+    On Error GoTo f
+    Dim d(2) As Double, x As Double, y As Double, z As Double
+    d(ax) = sgn
+    If body.GetExtremePoint(d(0), d(1), d(2), x, y, z) Then
+        If ax = 0 Then
+            v = x
+        ElseIf ax = 1 Then
+            v = y
+        Else
+            v = z
+        End If
+        BodyExtent = True
+    End If
+    Exit Function
+f:
+    BodyExtent = False
+End Function
+
+' Duz levha mi? (ax = kalinlik ekseni)
+Function PlateOk(bodies As Variant, ax As Long) As Boolean
+    PlateOk = False
+    Dim i As Long, j As Long, n As Long, faces As Variant, fc As Object, s As Object
+    Dim p As Variant, d As Double, ar As Double, tot As Double, bad As Double
+    Dim posArr() As Double, arArr() As Double, lo As Double, hi As Double
+    ReDim posArr(0): ReDim arArr(0)
+    n = 0
+    For i = 0 To UBound(bodies)
+        faces = bodies(i).GetFaces
+        If IsArray(faces) Then
+            For j = 0 To UBound(faces)
+                Set fc = faces(j)
+                ar = fc.GetArea
+                tot = tot + ar
+                Set s = fc.GetSurface
+                If s.IsPlane Then
+                    p = s.PlaneParams                   ' nx, ny, nz, px, py, pz
+                    d = Abs(p(ax))
+                    If d > 0.999 Then
+                        ' kalinliga dik yuz: duzlemin kendi konumu (kesin)
+                        ReDim Preserve posArr(n): ReDim Preserve arArr(n)
+                        posArr(n) = p(3 + ax)
+                        arArr(n) = ar
+                        n = n + 1
+                    ElseIf d > 0.001 Then
+                        bad = bad + ar                         ' egik yuz / pah
+                    End If
+                ElseIf s.IsCylinder Then
+                    p = s.CylinderParams                ' ox, oy, oz, ax, ay, az, r
+                    If Abs(p(3 + ax)) < 0.999 Then bad = bad + ar
+                ElseIf s.IsCone Then
+                    p = s.ConeParams                    ' havsa / matkap ucu: eksen paralel olmali
+                    If Abs(p(3 + ax)) < 0.999 Then bad = bad + ar
+                Else
+                    bad = bad + ar                             ' torus, kure, serbest yuzey
+                End If
+            Next
+        End If
+    Next
+    If n < 2 Or tot <= 0 Then Exit Function
+    lo = posArr(0): hi = posArr(0)
+    For i = 1 To n - 1
+        If posArr(i) < lo Then lo = posArr(i)
+        If posArr(i) > hi Then hi = posArr(i)
+    Next
+    If hi - lo < 0.0001 Then Exit Function
+    If (hi - lo) * 1000# > LAZER_MAX_KALINLIK_MM + 0.01 Then Exit Function
+    For i = 0 To n - 1
+        If Abs(posArr(i) - lo) > 0.00001 And Abs(posArr(i) - hi) > 0.00001 Then bad = bad + arArr(i)   ' kademe / cep
+    Next
+    PlateOk = (bad / tot <= LEVHA_HATA_ORANI)
+End Function
+
+' Profil ekseni: duvar alani (boya paralel ve boyun PROFIL_BOY_KAPSAMA kadarini kaplayan yuzler)
+' en buyuk olan eksen. ratio = duvar alani / toplam alan, tot = toplam alan (m2). Bulamazsa -1.
+Function ProfileAxis(bodies As Variant, bb() As Double, ratio As Double, tot As Double) As Long
+    ProfileAxis = -1
+    ratio = 0: tot = 0
+    Dim i As Long, j As Long, a As Long, faces As Variant, fc As Object, s As Object, p As Variant, fb As Variant
+    Dim ar As Double, lon(2) As Double, isPl As Boolean, isCy As Boolean, along As Boolean, haveBox As Boolean
+    For i = 0 To UBound(bodies)
+        faces = bodies(i).GetFaces
+        If IsArray(faces) Then
+            For j = 0 To UBound(faces)
+                Set fc = faces(j)
+                ar = fc.GetArea
+                tot = tot + ar
+                Set s = fc.GetSurface
+                isPl = s.IsPlane
+                isCy = False
+                If isPl Then
+                    p = s.PlaneParams
+                Else
+                    isCy = s.IsCylinder
+                    If isCy Then p = s.CylinderParams
+                End If
+                haveBox = False
+                If isPl Or isCy Then
+                    For a = 0 To 2
+                        If isPl Then
+                            along = (Abs(p(a)) < 0.001)           ' boya paralel duz duvar
+                        Else
+                            along = (Abs(p(3 + a)) > 0.999)       ' boru / kose radyusu
+                        End If
+                        If along Then
+                            If Not haveBox Then
+                                fb = fc.GetBox
+                                haveBox = True
+                            End If
+                            If (fb(a + 3) - fb(a)) >= PROFIL_BOY_KAPSAMA * (bb(a + 3) - bb(a)) Then lon(a) = lon(a) + ar
+                        End If
+                    Next
+                End If
+            Next
+        End If
+    Next
+    If tot <= 0 Then Exit Function
+    a = 0
+    For i = 1 To 2
+        If lon(i) > lon(a) Then a = i
+    Next
+    ratio = lon(a) / tot
+    ProfileAxis = a
 End Function
 
 ' Sac metal bukum ozelligi mi? (Flat Pattern altindaki bukumler dahil)

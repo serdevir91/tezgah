@@ -32,7 +32,7 @@ namespace Tezgah.Shared
         {
             Dictionary<string, object> info = ReadInfo();
             if (info == null)
-                return Fail("SOLIDWORKS eklentisi calismiyor (ai.json yok). SOLIDWORKS'u acin ve TEZGAH eklentisinin yuklu oldugunu kontrol edin.");
+                return Fail("The SOLIDWORKS add-in is not running (no ai.json). Open SOLIDWORKS and check that the TEZGAH add-in is loaded.");
             int port = (int)Json.Num(info, "port", 0);
             string token = Json.Str(info, "token", "");
             var req = new Dictionary<string, object> { ["token"] = token, ["tool"] = tool, ["args"] = args ?? new Dictionary<string, object>() };
@@ -41,7 +41,7 @@ namespace Tezgah.Shared
                 using (var c = new TcpClient())
                 {
                     IAsyncResult ar = c.BeginConnect(IPAddress.Loopback, port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(3000)) return Fail("SOLIDWORKS eklentisine baglanilamadi (port " + port + "). SOLIDWORKS kapali olabilir.");
+                    if (!ar.AsyncWaitHandle.WaitOne(3000)) return Fail("Could not connect to the SOLIDWORKS add-in (port " + port + "). SOLIDWORKS may be closed.");
                     c.EndConnect(ar);
                     c.ReceiveTimeout = timeoutMs;
                     c.SendTimeout = 10000;
@@ -50,13 +50,13 @@ namespace Tezgah.Shared
                         byte[] data = new UTF8Encoding(false).GetBytes(Json.Write(req) + "\n");
                         ns.Write(data, 0, data.Length);
                         string line = ReadLine(ns);
-                        if (line == null) return Fail("Eklenti yanit vermeden baglantiyi kapatti.");
+                        if (line == null) return Fail("The add-in closed the connection without a reply.");
                         return Json.Obj(Json.Parse(line));
                     }
                 }
             }
-            catch (IOException) { return Fail("Zaman asimi: SOLIDWORKS mesgul ya da bir pencere yanit bekliyor."); }
-            catch (SocketException ex) { return Fail("SOLIDWORKS eklentisine baglanilamadi: " + ex.Message); }
+            catch (IOException) { return Fail("Timeout: SOLIDWORKS is busy or a window is waiting for an answer."); }
+            catch (SocketException ex) { return Fail("Could not connect to the SOLIDWORKS add-in: " + ex.Message); }
         }
 
         /// <summary>Reads bytes up to '\n' and decodes UTF-8 (max 64 MB).</summary>
@@ -69,7 +69,7 @@ namespace Tezgah.Shared
                 if (b < 0) return buf.Length == 0 ? null : Encoding.UTF8.GetString(buf.ToArray());
                 if (b == '\n') return Encoding.UTF8.GetString(buf.ToArray()).TrimEnd('\r');
                 buf.WriteByte((byte)b);
-                if (buf.Length > 64L * 1024 * 1024) throw new IOException("Satir cok uzun");
+                if (buf.Length > 64L * 1024 * 1024) throw new IOException("Line too long");
             }
         }
 

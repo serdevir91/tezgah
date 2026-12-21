@@ -1,99 +1,102 @@
 # TEZGAH
 
-**SOLIDWORKS içinde imalat tezgahı.** Sac, profil, teknik resim ve montaj işlerini tek sekmeden yapan bir SOLIDWORKS eklentisi. Claude, Codex gibi yapay zekalar da bu eklentiyle SOLIDWORKS'e bağlanıp çalışabilir.
+**A manufacturing workbench inside SOLIDWORKS.** One ribbon tab for sheet metal, profiles, drawings and assemblies. AI assistants such as Claude and Codex can also connect to SOLIDWORKS through it.
 
-> **Beta.** Henüz gerçek SOLIDWORKS üzerinde çalıştırılmadı; ilk deneme sürümüdür. Önemli dosyalarda çalıştırmadan önce yedek alın; makroların çoğunda "Deneme modu" vardır.
+> **Beta.** Not yet run on a real SOLIDWORKS install; this is the first test release. Back up important files before running a macro. Most macros have a "Dry run" option.
 
-## Ne yapar
+## What it does
 
-- SOLIDWORKS'te **TEZGAH** sekmesi açar (parça, montaj, resim).
-- **13 imalat makrosu** tek tıkla çalışır:
+- Adds a **TEZGAH** tab to SOLIDWORKS (parts, assemblies, drawings).
+- **20 manufacturing macros**, one click each:
 
-| Grup | Makrolar |
+| Group | Macros |
 |---|---|
-| Özellik | Malzeme ata, Toplu özellik (Malzeme, Ağırlık, TeminŞekli, Adet) |
-| Sac / Profil | Sac DWG (lazer açınımları), Profil ayır, Lama ayır, Lama DWG, Kaynak çentiği (tırnak-yuva) |
-| Teknik Resim | Otomatik teknik resim, Ölçü ekle, Toplu PDF |
-| Montaj | Otomatik patlatma (söküm sırasıyla), Patlatma resmi (BOM + balon), Görsel aktar |
+| Properties | Assign material, Batch properties (Material, Weight, procurement type detected from geometry, Quantity) |
+| Sheet / Profile | Sheet metal DWG (laser), Sheet metal DXF, Split profiles, Split parts by keyword, Flat bar DWG, Weld tabs and slots |
+| Drawings | Auto drawings, Add dimensions, Batch PDF, Drawing check (Excel) |
+| Assembly | Auto explode (real disassembly order), Exploded drawing (BOM + balloons), Export images and BOM, Assembly photos |
+| Design tools | Stock size, Link dimensions, Name dimensions, Model check |
 
-- **Merkezi ayar penceresi** (TEZGAH > Ayarlar). Her makronun bütün ayarları tek pencerede. Düğmeye basınca makro bu ayarlarla, soru sormadan çalışır; sonuç mesajları tek pencerede gelir. Boş bırakılan klasör ve montaj alanları SOLIDWORKS'te açık olan belgeden alınır.
-- **Kendi makronu ekle** (Ayarlar > Makro ekle / çıkar). Herhangi bir `.swp` / `.swb` makro şeride kendi grubunda düğme olur. İkonu kendiliğinden çizilir.
-- **Yapay zeka bağlantısı (MCP).** Claude Code, Claude Desktop, Codex ve diğer MCP istemcileri bu bilgisayardaki SOLIDWORKS'ü kullanır:
-  - Belge bilgisi, montaj ağacı ve adetler, özellikler, malzeme, kütle, sınır kutusu okur.
-  - Özellik yazar, kaydeder, STEP/PDF/STL dışa aktarır.
-  - TEZGAH makrolarını kullanıcının ayarlarıyla çalıştırır, ayarı tek seferlik değiştirebilir.
-  - Kendi yazdığı VBA kodunu çalıştırır (tam SOLIDWORKS API'si).
-  - **Bağlantı bir kez kurulur.** "Claude Code'a bağla" düğmesi istemcinin "her zaman izin ver" kuralını da yazar, yapay zeka her işlemde izin sormaz. Oturum anahtarı her açılışta kendiliğinden yenilenir.
-- **Öz-test** düğmesi kurulumun durumunu raporlar.
+- **Central settings window** (TEZGAH > Settings) holds every setting of every macro. 13 macros then run with these settings and ask no questions; results come back in one message. Empty folder and assembly fields are taken from the document open in SOLIDWORKS. The 7 newer macros (Sheet metal DXF, Design tools, Drawing check, Assembly photos) still open their own window.
+- **Add your own macros** (Settings > Add / remove macros). Any `.swp` / `.swb` becomes a ribbon button in its own group, with a generated icon.
+- **AI connection (MCP).** Claude Code, Claude Desktop, Codex and other MCP clients can use SOLIDWORKS on this PC:
+  - read document info, the assembly tree with quantities, properties, material, mass and bounding box;
+  - write properties, save, export STEP/PDF/STL;
+  - run TEZGAH macros with your settings, with one-off overrides;
+  - run their own VBA code (full SOLIDWORKS API).
+  - **Connect once.** "Connect Claude Code" also writes the client's "always allow" rule, so the AI does not ask for permission on every action. The session key renews itself on every start.
+- **Self-test** reports the state of the install.
 
-## Kurulum
+The macros' own messages and reports are still in Turkish.
 
-1. [Releases](../../releases) sayfasında **Assets** altındaki `Tezgah-x.y.z-beta.zip` dosyasını indirin. "Source code (zip)" kurulum paketi değildir, içinde `paket` klasörü yoktur.
-2. Zip'i `C:\` gibi kalıcı bir yere açın; içinden her sürümde aynı adlı `Tezgah` klasörü çıkar (`C:\Tezgah`).
-3. SOLIDWORKS'ü kapatın.
-4. `kur.bat` dosyasına sağ tık, **Yönetici olarak çalıştır**. RegAsm'ın `RA0000` uyarısı normaldir.
-5. SOLIDWORKS'ü açın, **TEZGAH** sekmesi gelir.
+## Install
 
-**Güncelleme:** SOLIDWORKS'ü kapatın, yeni zip'i aynı yere açın; `Tezgah` klasörü eskisinin üzerine yazılır. `kur.bat` yeniden gerekmez (klasör değiştiyse gerekir).
+1. On the [Releases](../../releases) page download `Tezgah-x.y.z-beta.zip` under **Assets**. "Source code (zip)" is not the install package and has no `paket` folder.
+2. Unzip it to a permanent place such as `C:\`. Every release contains the same `Tezgah` folder (`C:\Tezgah`).
+3. Close SOLIDWORKS.
+4. Right-click `kur.bat` > **Run as administrator**. RegAsm's `RA0000` warning is normal.
+5. Start SOLIDWORKS; the **TEZGAH** tab appears. Press **Self-test** first.
 
-**Kaldırma:** `kaldir.bat` (yönetici).
+**Update:** close SOLIDWORKS and unzip the new release to the same place; the `Tezgah` folder is overwritten. No need to run `kur.bat` again unless the folder moved.
 
-Gereksinimler: Windows 10/11 x64, SOLIDWORKS (64 bit; hangi sürümlerde çalıştığı henüz denenmedi), .NET Framework 4.8 (Windows'ta hazır gelir).
+**Uninstall:** `kaldir.bat` (as administrator).
 
-## Yapay zekayı bağlamak
+Requirements: Windows 10/11 x64, SOLIDWORKS 64-bit (supported versions not tested yet), .NET Framework 4.8 (built into Windows).
 
-TEZGAH > **AI bağlantısı** sayfasında:
+## Connecting an AI
 
-- **Claude Code'a bağla**: `claude mcp add --scope user tezgah ...` çalıştırır ve `~/.claude/settings.json` içine `mcp__tezgah` izin kuralını ekler.
-- **Claude Desktop'a bağla**: `claude_desktop_config.json` içine sunucuyu yazar. Claude Desktop izni araç başına sorar: her aracın ilk kullanımında bir kez "Her zaman izin ver" seçin (en çok araç sayısı kadar, sonra sormaz).
-- **Codex'e bağla**: `~/.codex/config.toml` içine `[mcp_servers.tezgah]` ve `default_tools_approval_mode = "approve"` yazar (Codex belgelerine göre; eski Codex sürümlerinde bu anahtar olmayabilir, o zaman Codex bir kez sorar).
-- **Satırları kopyala**: diğer MCP istemcileri için. Köprü `paket\embed\Tezgah.Mcp.exe`, stdio sunucudur, argüman almaz.
+On the TEZGAH > **AI connection** page:
 
-Değiştirilen her yapılandırma dosyasının ilk hali `*.tezgah-yedek` olarak saklanır.
+- **Connect Claude Code** runs `claude mcp add --scope user tezgah ...` and adds the `mcp__tezgah` allow rule to `~/.claude/settings.json`.
+- **Connect Claude Desktop** writes the server into `claude_desktop_config.json`. Claude Desktop asks once per tool: choose "Always allow" the first time each tool is used.
+- **Connect Codex** writes `[mcp_servers.tezgah]` with `default_tools_approval_mode = "approve"` into `~/.codex/config.toml` (per the Codex docs; older Codex versions may not know this key and will ask once).
+- **Copy lines** for other MCP clients. The bridge is `paket\embed\Tezgah.Mcp.exe`, a stdio server without arguments.
 
-Güvenlik: "izin sormasın" açıkken yapay zeka `run_vba` (rastgele VBA kodu) ve `save_document` dahil tüm araçları onaysız çalıştırır; bunu istemiyorsanız AI sayfasında kapatın. Eklenti yalnız `127.0.0.1` (bu bilgisayar) üzerinden ve oturum anahtarıyla bağlantı kabul eder. Dosya değiştiren her araç kayıt dosyasına yazılır. Bağlantı Ayarlar'dan kapatılabilir.
+The first version of every config file it changes is kept as `*.tezgah-yedek`.
 
-| Araç | Ne yapar |
+Security: with "don't ask for permission" on, the AI runs every tool without approval, including `run_vba` (arbitrary VBA code) and `save_document`; turn it off on the AI page if you do not want that. The add-in only accepts connections from `127.0.0.1` (this PC) with the session key. Every tool that changes files is logged. The connection can be switched off in Settings.
+
+| Tool | What it does |
 |---|---|
-| `sw_status` | SOLIDWORKS sürümü, etkin belge |
-| `list_open_documents` | Açık belgeler |
-| `get_document_info` | Konfigürasyon, özellik, malzeme, kütle, sınır kutusu |
-| `get_assembly_tree` | Bileşen ağacı ve adetler |
-| `get_selection` | Seçili nesneler |
-| `list_macros` | Makrolar ve şu anki ayar değerleri |
-| `open_document` | Dosya açar (varsayılan salt okunur) |
-| `set_custom_property` | Özellik yazar (kaydetmez) |
-| `save_document` | Kaydeder |
-| `export_document` | STEP / PDF / STL / ... kopya |
-| `run_macro` | TEZGAH makrosunu ayarlarla, penceresiz çalıştırır |
-| `run_vba` | VBA kodu çalıştırır, çıktıyı döner |
+| `sw_status` | SOLIDWORKS version, active document |
+| `list_open_documents` | Open documents |
+| `get_document_info` | Configurations, properties, material, mass, bounding box |
+| `get_assembly_tree` | Component tree and quantities |
+| `get_selection` | Selected objects |
+| `list_macros` | Macros and their current settings |
+| `open_document` | Opens a file (read-only by default) |
+| `set_custom_property` | Writes a property (does not save) |
+| `save_document` | Saves |
+| `export_document` | STEP / PDF / STL / ... copy |
+| `run_macro` | Runs a TEZGAH macro with its settings, without a window |
+| `run_vba` | Runs VBA code and returns the output |
 
-## Dosyalar
+## Files
 
-| Ne | Nerede |
+| What | Where |
 |---|---|
-| Ayarlar | `%APPDATA%\Tezgah\ayarlar.json` |
-| Eklenen makrolar | `%APPDATA%\Tezgah\kullanici_makrolari.json` |
-| Kayıt (log) | `%LOCALAPPDATA%\Tezgah\logs\` |
-| Yapay zeka bağlantı bilgisi | `%LOCALAPPDATA%\Tezgah\ai.json` |
+| Settings | `%APPDATA%\Tezgah\ayarlar.json` |
+| Added macros | `%APPDATA%\Tezgah\kullanici_makrolari.json` |
+| Log | `%LOCALAPPDATA%\Tezgah\logs\` |
+| AI connection info | `%LOCALAPPDATA%\Tezgah\ai.json` |
 
-## Geliştirme
+## Development
 
-macOS'ta derlenir (SOLIDWORKS gerekmez, yalnız çalıştırmak için gerekir):
+Builds on macOS (SOLIDWORKS is only needed to run it):
 
 ```bash
-./build.sh            # testler + eklenti (embed, copy) + MCP köprüsü + dist/Tezgah-<sürüm>-beta.zip
-SYNC=1 ./build.sh     # önce makroları ../montaj_editor/macros'tan yeniler
+./build.sh            # tests + add-in (embed, copy) + MCP bridge + dist/Tezgah-<version>-beta.zip
+SYNC=1 ./build.sh     # first refresh the macros from ../montaj_editor/macros
 ```
 
-- `src/Tezgah/`: eklenti (C#, .NET Framework 4.8, x64, COM).
-- `src/Tezgah.Mcp/`: MCP köprüsü (stdio JSON-RPC, TCP ile eklentiye).
-- `src/Shared/`: JSON, araç listesi, MCP protokolü (iki projeye kaynak olarak girer, ek DLL yok).
-- `src/Tezgah.Tests/`: SOLIDWORKS'süz testler (xUnit, .NET 8).
-- `macros/`: hazır `.swb` makrolar ve `catalog.json` (ayar tanımları). Kaynakları ayrı depoda tutulur, `tools/sync_macros.py` ile kopyalanır.
+- `src/Tezgah/`: the add-in (C#, .NET Framework 4.8, x64, COM).
+- `src/Tezgah.Mcp/`: MCP bridge (stdio JSON-RPC, TCP to the add-in).
+- `src/Shared/`: JSON, tool list, MCP protocol (compiled into both projects as source, no extra DLL).
+- `src/Tezgah.Tests/`: tests without SOLIDWORKS (xUnit, .NET 8).
+- `macros/`: ready `.swb` macros and `catalog.json` (settings definitions). Their sources live in a separate repo; `tools/sync_macros.py` copies them, adds the English text from `tools/catalog_en.yaml` and refuses files with work paths or project names.
 
-Interop kipleri: `kur.bat` = gömülü interop (önerilen); `kur_yedek.bat` = interop DLL'leri eklentinin yanında (yedek; DLL'ler kurulumda SOLIDWORKS'ün `api\redist` klasöründen kopyalanır, pakette Dassault dosyası yoktur).
+Interop modes: `kur.bat` = embedded interop (recommended); `kur_yedek.bat` = interop DLLs next to the add-in (fallback; the DLLs are copied from SOLIDWORKS' own `api\redist` folder at install time, the package ships no Dassault files).
 
 ---
 
-SOLIDWORKS, Dassault Systèmes'in tescilli markasıdır. TEZGAH bağımsız bir eklentidir.
+SOLIDWORKS is a registered trademark of Dassault Systèmes. TEZGAH is an independent add-in.

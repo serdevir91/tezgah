@@ -30,32 +30,32 @@ for m in embed copy; do
 done
 cp macros/*.swb macros/catalog.json "$OUT/macros/"
 cp kur.bat kur_yedek.bat kaldir.bat "$OUT/"
-python3 - "$OUT/BENIOKU.txt" "$VER" <<'PY'
+python3 - "$OUT/README.txt" "$VER" <<'PY'
 import sys
-text = f"""TEZGAH {sys.argv[2]} beta - SOLIDWORKS imalat eklentisi
+text = f"""TEZGAH {sys.argv[2]} beta - SOLIDWORKS manufacturing add-in
 
-KURULUM (bir kez)
-1. Bu "Tezgah" klasorunu kalici bir yere koyun, ornegin C:\\Tezgah
-2. SOLIDWORKS'u kapatin.
-3. kur.bat dosyasina sag tik > Yonetici olarak calistir.
-4. SOLIDWORKS'u acin: TEZGAH sekmesi gelir.
+INSTALL (once)
+1. Put this "Tezgah" folder in a permanent place, for example C:\\Tezgah
+2. Close SOLIDWORKS.
+3. Right-click kur.bat > Run as administrator.
+4. Open SOLIDWORKS: the TEZGAH tab appears.
 
-GUNCELLEME
-SOLIDWORKS'u kapatin, yeni zip'i ayni yere acin (icindeki "Tezgah" klasoru eskisinin
-uzerine yazilir). kur.bat gerekmez.
-Klasor degistiyse kur.bat'i yeniden calistirin.
+UPDATE
+Close SOLIDWORKS and unzip the new zip to the same place (its "Tezgah" folder
+overwrites the old one). No need to run kur.bat.
+If the folder moved, run kur.bat again.
 
-KULLANIM
-- TEZGAH > Ayarlar: tum makro ayarlari, makro ekleme, yapay zeka baglantisi.
-- Makro dugmeleri bu ayarlarla, soru sormadan calisir.
-- TEZGAH > AI baglantisi > "Claude Code'a bagla" (veya Desktop / Codex): bir kez yapilir.
+USE
+- TEZGAH > Settings: all macro settings, adding macros, AI connection.
+- Macro buttons run with these settings, without asking.
+- TEZGAH > AI connection > "Connect Claude Code" (or Desktop / Codex): done once.
 
-SORUN
-- Sekme yok: Araclar > Eklentiler listesinde TEZGAH isaretli mi? Degilse kur_yedek.bat (yonetici).
-- Oz-test dugmesi masaustune Tezgah_oz-test.txt yazar; sorun olursa bu dosyayi gonderin.
-- Kaldirmak: kaldir.bat (yonetici).
+TROUBLESHOOTING
+- No tab: is TEZGAH ticked in Tools > Add-Ins? If not, run kur_yedek.bat (as administrator).
+- The Self-test button writes Tezgah_selftest.txt to the desktop; send this file if something goes wrong.
+- To uninstall: kaldir.bat (as administrator).
 """
 open(sys.argv[1], "w", newline="\r\n", encoding="utf-8").write(text)
 PY
 (cd dist && rm -f "$NAME.zip" && zip -qr "$NAME.zip" Tezgah)
-echo "hazir: $(pwd)/dist/$NAME.zip ($(du -h "dist/$NAME.zip" | cut -f1))"
+echo "ready: $(pwd)/dist/$NAME.zip ($(du -h "dist/$NAME.zip" | cut -f1))"

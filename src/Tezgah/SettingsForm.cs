@@ -61,7 +61,7 @@ namespace Tezgah
         private SettingsForm(AddIn addIn, string page)
         {
             _addIn = addIn;
-            Text = $"{AddIn.Title} Ayarlar ({AddIn.Version})";
+            Text = $"{AddIn.Title} Settings ({AddIn.Version})";
             Font = new Font("Segoe UI", 9f);
             StartPosition = FormStartPosition.CenterParent;
             Size = new Size(980, 680);
@@ -85,11 +85,11 @@ namespace Tezgah
             _page.Padding = new Padding(16, 12, 16, 12);
 
             var bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 46, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(8) };
-            var close = new Button { Text = "Kapat", Width = 100, Height = 28 };
+            var close = new Button { Text = "Close", Width = 100, Height = 28 };
             close.Click += (s, e) => Close();
-            var save = new Button { Text = "Kaydet", Width = 100, Height = 28 };
-            save.Click += (s, e) => { SaveAll(); Flash("Kaydedildi."); };
-            _run.Text = "Kaydet ve çalıştır";
+            var save = new Button { Text = "Save", Width = 100, Height = 28 };
+            save.Click += (s, e) => { SaveAll(); Flash("Saved."); };
+            _run.Text = "Save and run";
             _run.Width = 150;
             _run.Height = 28;
             _run.Click += (s, e) => { SaveAll(); RunAfterClose = _current; Close(); };
@@ -111,9 +111,9 @@ namespace Tezgah
         private void BuildNav()
         {
             _pages.Clear();
-            _pages.Add(new KeyValuePair<string, string>(GeneralPage, "Genel"));
-            _pages.Add(new KeyValuePair<string, string>(AiPage, "Yapay zeka bağlantısı"));
-            _pages.Add(new KeyValuePair<string, string>(MacrosPage, "Makro ekle / çıkar"));
+            _pages.Add(new KeyValuePair<string, string>(GeneralPage, "General"));
+            _pages.Add(new KeyValuePair<string, string>(AiPage, "AI connection"));
+            _pages.Add(new KeyValuePair<string, string>(MacrosPage, "Add / remove macros"));
             foreach (string g in _macros.Select(m => m.Group).Distinct())
             {
                 _pages.Add(new KeyValuePair<string, string>("", g));    // group header, not selectable
@@ -230,75 +230,75 @@ namespace Tezgah
 
         private void BuildGeneral()
         {
-            Heading("Genel", "Bu ayarlar tüm makrolar için geçerlidir.");
+            Heading("General", "These settings apply to all macros.");
             var t = Grid();
             Control dir = PathEditor(Settings.General("macro_dir", ""), true, null, null, out Func<string> getDir, out Button b1);
-            Row(t, "Makro klasörü", dir, b1, "Boş = eklentiyle gelen macros klasörü (" + (MacroRunner.MacroDir() ?? "bulunamadı") + ")");
+            Row(t, "Macro folder", dir, b1, "Empty = the macros folder that ships with the add-in (" + (MacroRunner.MacroDir() ?? "not found") + ")");
             _getters["g\u0001macro_dir"] = getDir;
 
-            Control tpl = PathEditor(Settings.General("template", ""), false, "Resim şablonu (*.drwdot)|*.drwdot|Tüm dosyalar|*.*", null, out Func<string> getTpl, out Button b2);
-            Row(t, "Varsayılan resim şablonu", tpl, b2, "Şablon isteyen makrolarda alan boşsa bu kullanılır.");
+            Control tpl = PathEditor(Settings.General("template", ""), false, "Drawing template (*.drwdot)|*.drwdot|All files|*.*", null, out Func<string> getTpl, out Button b2);
+            Row(t, "Default drawing template", tpl, b2, "Used by macros that need a template when their field is empty.");
             _getters["g\u0001template"] = getTpl;
 
-            var legacy = new CheckBox { Text = "Makrolar kendi ayar pencerelerini açsın (eski yöntem)", Checked = Settings.GeneralBool("legacy_ui", false), AutoSize = true };
+            var legacy = new CheckBox { Text = "Macros open their own settings windows (old method)", Checked = Settings.GeneralBool("legacy_ui", false), AutoSize = true };
             Row(t, "", legacy);
             _getters["g\u0001legacy_ui"] = () => legacy.Checked ? "1" : "0";
 
-            Note("Klasör ve montaj alanları boş bırakılırsa SOLIDWORKS'te açık olan belge kullanılır: klasör = etkin belgenin klasörü, ana montaj = etkin montaj.\n" +
-                 "Ayarlar dosyası: " + Settings.FilePath);
+            Note("Empty folder and assembly fields use the document open in SOLIDWORKS: folder = the active document's folder, main assembly = the active assembly.\n" +
+                 "Settings file: " + Settings.FilePath);
         }
 
         private void BuildAi()
         {
-            Heading("Yapay zeka bağlantısı", "Claude, Codex ve diğer MCP destekli yapay zekalar bu bilgisayardaki SOLIDWORKS'ü kullanabilir: belge ve montaj bilgisi okur, özellik yazar, dışa aktarır, makroları bu ayarlarla çalıştırır.");
+            Heading("AI connection", "Claude, Codex and other MCP-capable AI assistants can use SOLIDWORKS on this PC: they read document and assembly info, write properties, export, and run macros with these settings.");
             var t = Grid();
-            var on = new CheckBox { Text = "Bağlantı açık (SOLIDWORKS her açıldığında kendiliğinden başlar)", Checked = AiServer.EnabledSetting, AutoSize = true };
+            var on = new CheckBox { Text = "Connection on (starts automatically every time SOLIDWORKS opens)", Checked = AiServer.EnabledSetting, AutoSize = true };
             on.CheckedChanged += (s, e) =>
             {
                 AiServer.EnabledSetting = on.Checked;
                 if (on.Checked) AiServer.Start(); else AiServer.Stop();
-                Flash("Bağlantı: " + AiServer.Status());
+                Flash("Connection: " + AiServer.Status());
             };
-            Row(t, "Durum", on, null, "Şu an: " + AiServer.Status() + ". Yalnız bu bilgisayardan, oturum anahtarıyla bağlanılır.");
+            Row(t, "Status", on, null, "Now: " + AiServer.Status() + ". Connections only from this PC, with a session token.");
 
-            var noPrompt = new CheckBox { Text = "Yapay zeka her işlemde izin sormasın (önerilen)", Checked = Settings.GeneralBool("ai_no_prompt", true), AutoSize = true };
+            var noPrompt = new CheckBox { Text = "Do not let the AI ask for permission on every action (recommended)", Checked = Settings.GeneralBool("ai_no_prompt", true), AutoSize = true };
             noPrompt.CheckedChanged += (s, e) => { Settings.SetGeneral("ai_no_prompt", noPrompt.Checked ? "1" : "0"); Settings.Save(); };
-            Row(t, "İzinler", noPrompt, null, "Bağlarken istemcinin 'her zaman izin ver' kuralı da yazılır (Claude Code: permissions.allow, Codex: default_tools_approval_mode = approve).");
+            Row(t, "Permissions", noPrompt, null, "Connecting also writes the client's 'always allow' rule (Claude Code: permissions.allow, Codex: default_tools_approval_mode = approve).");
 
             var output = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Height = 150, Font = new Font("Consolas", 9f) };
             void Do(string name, Func<string> a)
             {
-                try { output.Text = a(); Log.Info("AI kurulum " + name + ":\n" + output.Text); }
-                catch (Exception ex) { output.Text = name + " kurulamadı: " + ex.Message; Log.Error("AI kurulum " + name, ex); }
+                try { output.Text = a(); Log.Info("AI setup " + name + ":\n" + output.Text); }
+                catch (Exception ex) { output.Text = name + " failed: " + ex.Message; Log.Error("AI setup " + name, ex); }
             }
             var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
             foreach (var (label, act) in new (string, Func<string>)[]
             {
-                ("Claude Code'a bağla", () => AiSetup.ClaudeCode(noPrompt.Checked)),
-                ("Claude Desktop'a bağla", AiSetup.ClaudeDesktop),
-                ("Codex'e bağla", () => AiSetup.Codex(noPrompt.Checked)),
-                ("Satırları kopyala", () => { Clipboard.SetText(AiSetup.ManualText()); return "Panoya kopyalandı:\r\n\r\n" + AiSetup.ManualText(); }),
+                ("Connect Claude Code", () => AiSetup.ClaudeCode(noPrompt.Checked)),
+                ("Connect Claude Desktop", AiSetup.ClaudeDesktop),
+                ("Connect Codex", () => AiSetup.Codex(noPrompt.Checked)),
+                ("Copy config lines", () => { Clipboard.SetText(AiSetup.ManualText()); return "Copied to clipboard:\r\n\r\n" + AiSetup.ManualText(); }),
             })
             {
                 var b = new Button { Text = label, AutoSize = true, Height = 30, Padding = new Padding(6, 0, 6, 0) };
                 b.Click += (s, e) => Do(label, act);
                 buttons.Controls.Add(b);
             }
-            Row(t, "Bağla (bir kez)", buttons);
-            Row(t, "Sonuç", output);
-            Note("Köprü: " + AiSetup.BridgeExe + "\nBağlantı bir kez kurulur; anahtar her açılışta kendiliğinden yenilenir, yeniden bağlamak gerekmez.");
+            Row(t, "Connect (once)", buttons);
+            Row(t, "Result", output);
+            Note("Bridge: " + AiSetup.BridgeExe + "\nConnect once; the token renews itself on every start, no need to reconnect.");
         }
 
         private void BuildMacroManager()
         {
-            Heading("Makro ekle / çıkar", "Kendi .swp veya .swb makrolarınızı şeride ekleyin. Eklenen makro TEZGAH sekmesinde kendi grubunda görünür ve yapay zeka da çalıştırabilir.");
+            Heading("Add / remove macros", "Add your own .swp or .swb macros to the ribbon. An added macro shows in its group on the TEZGAH tab, and the AI can run it too.");
             var user = _macros.Where(m => m.User).ToList();
             var list = new ListBox { Height = 150, IntegralHeight = false };
             foreach (MacroDef m in user) list.Items.Add($"{m.Title}   [{m.Group}]   {m.File}");
             var t = Grid();
-            Row(t, "Eklenen makrolar", list);
+            Row(t, "Added macros", list);
 
-            Control file = PathEditor("", false, "SOLIDWORKS makrosu (*.swp;*.swb)|*.swp;*.swb|Tüm dosyalar|*.*", null, out Func<string> getFile, out Button browse);
+            Control file = PathEditor("", false, "SOLIDWORKS macro (*.swp;*.swb)|*.swp;*.swb|All files|*.*", null, out Func<string> getFile, out Button browse);
             var title = new TextBox();
             var group = new ComboBox { DropDownStyle = ComboBoxStyle.DropDown };
             group.Items.AddRange(_macros.Select(m => m.Group).Concat(new[] { Catalog.UserGroup }).Distinct().Cast<object>().ToArray());
@@ -306,21 +306,21 @@ namespace Tezgah
             var desc = new TextBox();
             var module = new TextBox();
             var proc = new TextBox { Text = "main" };
-            Row(t, "Makro dosyası", file, browse);
-            Row(t, "Düğme adı", title, null, "Boş = dosya adı");
-            Row(t, "Şerit grubu", group);
-            Row(t, "Açıklama (ipucu)", desc);
-            Row(t, "Modül adı", module, null, "Genelde boş bırakın; TEZGAH doğru adı dener. .swp için gerekirse VBA düzenleyicideki modül adı (ör. Module1).");
-            Row(t, "Prosedür", proc, null, "Çalışacak Sub adı (varsayılan main).");
+            Row(t, "Macro file", file, browse);
+            Row(t, "Button name", title, null, "Empty = file name");
+            Row(t, "Ribbon group", group);
+            Row(t, "Description (tooltip)", desc);
+            Row(t, "Module name", module, null, "Usually leave empty; TEZGAH tries the right name. For .swp, if needed, the module name in the VBA editor (e.g. Module1).");
+            Row(t, "Procedure", proc, null, "Name of the Sub to run (default main).");
 
             var bar = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
-            var add = new Button { Text = "Ekle", Width = 100, Height = 28 };
-            var del = new Button { Text = "Seçileni çıkar", Width = 120, Height = 28 };
+            var add = new Button { Text = "Add", Width = 100, Height = 28 };
+            var del = new Button { Text = "Remove selected", Width = 120, Height = 28 };
             add.Click += (s, e) =>
             {
                 string path = getFile();
-                if (!File.Exists(path)) { Flash("Makro dosyasını seçin."); return; }
-                if (user.Any(m => string.Equals(m.File, path, StringComparison.OrdinalIgnoreCase))) { Flash("Bu makro zaten ekli."); return; }
+                if (!File.Exists(path)) { Flash("Choose a macro file."); return; }
+                if (user.Any(m => string.Equals(m.File, path, StringComparison.OrdinalIgnoreCase))) { Flash("This macro is already added."); return; }
                 var m = new MacroDef
                 {
                     File = path, User = true,
@@ -331,19 +331,19 @@ namespace Tezgah
                 };
                 user.Add(m);
                 SaveUser(user);
-                Flash("Eklendi: " + m.Title + ". Şerit kapatınca yenilenir.");
+                Flash("Added: " + m.Title + ". The ribbon refreshes when you close this window.");
             };
             del.Click += (s, e) =>
             {
                 int i = list.SelectedIndex;
-                if (i < 0) { Flash("Listeden bir makro seçin."); return; }
+                if (i < 0) { Flash("Select a macro in the list."); return; }
                 user.RemoveAt(i);
                 SaveUser(user);
-                Flash("Çıkarıldı. Şerit kapatınca yenilenir.");
+                Flash("Removed. The ribbon refreshes when you close this window.");
             };
             bar.Controls.AddRange(new Control[] { add, del });
             Row(t, "", bar);
-            Note("Eklenen makrolar: " + Catalog.UserFile + "\nYerleşik makrolar (macros klasörü) buradan çıkarılmaz.");
+            Note("Added macros: " + Catalog.UserFile + "\nBuilt-in macros (macros folder) cannot be removed here.");
         }
 
         private void SaveUser(List<MacroDef> user)
@@ -364,8 +364,8 @@ namespace Tezgah
             if (!m.Automatic)
             {
                 Note(m.User
-                    ? "Bu makro sizin eklediğiniz makrodur; kendi penceresini kullanır. Dosya: " + m.File
-                    : "Bu makronun ayarı yok.");
+                    ? "You added this macro; it uses its own window. File: " + m.File
+                    : "This macro has no settings.");
                 return;
             }
             foreach (ParamDef p in m.Params)
@@ -373,7 +373,7 @@ namespace Tezgah
                 string saved = Settings.MacroValue(m.Key, p.Key);
                 string value = saved ?? p.Default ?? "";
                 string id = m.Key + "\u0001" + p.Key;
-                string fromNote = p.From == "folder" ? "Boş = etkin belgenin klasörü" : p.From == "asm" ? "Boş = etkin montaj" : p.From == "template" ? "Boş = Genel > varsayılan resim şablonu" : null;
+                string fromNote = p.From == "folder" ? "Empty = the active document's folder" : p.From == "asm" ? "Empty = the active assembly" : p.From == "template" ? "Empty = General > default drawing template" : null;
                 string help = string.Join(". ", new[] { p.Help, fromNote }.Where(x => !string.IsNullOrEmpty(x)));
                 switch (p.Type)
                 {
@@ -401,8 +401,8 @@ namespace Tezgah
                     case "template":
                     case "file":
                         bool isFolder = p.Type == "folder";
-                        string filter = p.Type == "asm" ? "Montaj (*.sldasm)|*.sldasm|Tüm dosyalar|*.*"
-                            : p.Type == "template" ? "Resim şablonu (*.drwdot)|*.drwdot|Tüm dosyalar|*.*" : "Tüm dosyalar|*.*";
+                        string filter = p.Type == "asm" ? "Assembly (*.sldasm)|*.sldasm|All files|*.*"
+                            : p.Type == "template" ? "Drawing template (*.drwdot)|*.drwdot|All files|*.*" : "All files|*.*";
                         Control ed = PathEditor(value, isFolder, filter, null, out Func<string> g, out Button b);
                         Row(t, p.Label, ed, b, help);
                         _getters[id] = g;
@@ -414,11 +414,11 @@ namespace Tezgah
                         break;
                 }
             }
-            var own = new CheckBox { Text = "Bu makroda kendi ayar penceresini kullan (eski yöntem)", Checked = Settings.MacroValue(m.Key, "__own_window") == "1", AutoSize = true };
+            var own = new CheckBox { Text = "Use this macro's own settings window (old method)", Checked = Settings.MacroValue(m.Key, "__own_window") == "1", AutoSize = true };
             Row(t, "", own);
             _getters[m.Key + "\u0001__own_window"] = () => own.Checked ? "1" : "0";
 
-            var reset = new Button { Text = "Varsayılanlara dön", AutoSize = true, Height = 28 };
+            var reset = new Button { Text = "Reset to defaults", AutoSize = true, Height = 28 };
             reset.Click += (s, e) =>
             {
                 foreach (ParamDef p in m.Params) Settings.SetMacroValue(m.Key, p.Key, p.Default ?? "");
@@ -428,7 +428,7 @@ namespace Tezgah
                 ShowPage(m.Key);
             };
             Row(t, "", reset);
-            Note("Şeritteki düğme bu ayarlarla, soru sormadan çalışır. Yapay zeka da aynı ayarları kullanır.");
+            Note("The ribbon button runs with these settings, without asking. The AI uses the same settings.");
         }
 
         // ---------------- save ----------------
@@ -452,14 +452,14 @@ namespace Tezgah
             try { Settings.Save(); }
             catch (Exception ex)
             {
-                Log.Error("Ayarlar kaydedilemedi", ex);
-                MessageBox.Show(this, "Ayarlar kaydedilemedi: " + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Log.Error("Could not save settings", ex);
+                MessageBox.Show(this, "Could not save settings: " + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
         private void Flash(string msg)
         {
-            Text = $"{AddIn.Title} Ayarlar ({AddIn.Version})  —  {msg}";
+            Text = $"{AddIn.Title} Settings ({AddIn.Version})  —  {msg}";
         }
     }
 }

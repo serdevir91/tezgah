@@ -1,0 +1,366 @@
+' ModelKontrol.swb
+' Acik parca ya da montaji tasarim hatalarina karsi kontrol eder ve rapor verir.
+' Resim cikarmadan, PDM'e gondermeden ya da revizyondan once calistir.
+'
+' KONTROLLER
+'   Her parca / montaj icin:
+'     - Yeniden olusturma (rebuild) hatalari ve uyarilari (What's Wrong listesi)
+'     - Tam tanimli OLMAYAN sketch'ler (mavi cizgili, "(-)" isaretli)
+'     - Fazla tanimli / cozulemeyen sketch'ler
+'     - Bastirilmis (suppressed) ozellikler
+'     - Parcada malzeme atanmamis
+'     - Eksik ya da bos ozellikler (Malzeme, Agirlik, TeminSekli - AYARLAR'dan degistirilebilir)
+'   Montajda ayrica:
+'     - Serbest / eksik baglanmis ust seviye bilesenler (sabitlenmemis, "(-)" isaretli)
+'     - Bastirilmis bilesenler
+'     - Hafif (lightweight) acildigi icin kontrol edilemeyen bilesenler
+'     - Montajdaki tum parca ve alt montajlar da (birer kez) kontrol edilir.
+' RAPOR
+'   Modelin yanina <model>_Kontrol.txt yazilir ve Not Defteri'nde acilir.
+'   Hicbir sey degistirilmez, kaydedilmez.
+' Calistirma: Tools > Macro > Run > dosya turu *.swb > bu dosyayi sec.
+
+Option Explicit
+
+' ===== AYARLAR =====
+Const CHECK_PARTS_IN_ASM As Boolean = True       ' montajdaki parcalari da kontrol et
+Const CHECK_PROPS As Boolean = True
+Const REPORT_SUPPRESSED As Boolean = True
+Const MAX_LINES As Long = 40                     ' her baslikta en fazla satir
+' Zorunlu ozellikler: AYARLAR icinde ReqProps fonksiyonunda (Turkce harf icerdigi icin)
+' ===================
+
+Const swDocPART As Long = 1
+Const swDocASSEMBLY As Long = 2
+Const swUnderConstrained As Long = 2
+Const swFullyConstrained As Long = 3
+Const swOverConstrained As Long = 4
+Const swNoSolution As Long = 5
+Const swInvalidSolution As Long = 6
+Const TTL As String = "Model Kontrol"
+
+Dim swApp As Object
+Dim fso As Object
+Dim rep As String
+Dim totErr As Long, totWarn As Long, totSketch As Long, totOther As Long
+Dim checkedDocs As Object
+
+' Parca icin zorunlu ozellikler (montajda Malzeme aranmaz). ; ile ayir.
+Function ReqProps(isAsm As Boolean) As String
+    Dim agirlik As String
+    agirlik = "A" & ChrW(287) & ChrW(305) & "rl" & ChrW(305) & "k"    ' Agirlik (Turkce harflerle)
+    If isAsm Then
+        ReqProps = agirlik & ";TeminSekli"
+    Else
+        ReqProps = "Malzeme;" & agirlik & ";TeminSekli"
+    End If
+End Function
+
+Sub main()
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    Set checkedDocs = CreateObject("Scripting.Dictionary")
+
+    Dim doc As Object
+    Set doc = swApp.ActiveDoc
+    If doc Is Nothing Then
+        MsgBox "Acik belge yok. Kontrol edilecek parca ya da montaji ac.", vbExclamation, TTL
+        Exit Sub
+    End If
+    If doc.GetType <> swDocPART And doc.GetType <> swDocASSEMBLY Then
+        MsgBox "Bu makro parca ve montajda calisir.", vbExclamation, TTL
+        Exit Sub
+    End If
+
+    rep = "MODEL KONTROL RAPORU" & vbCrLf & _
+          "Model : " & doc.GetTitle & vbCrLf & _
+          "Yol   : " & doc.GetPathName & vbCrLf & _
+          "Tarih : " & Format(Now, "dd.mm.yyyy hh:nn") & vbCrLf & _
+          String(70, "=") & vbCrLf
+
+    CheckDoc doc, True
+
+    If doc.GetType = swDocASSEMBLY Then
+        CheckAssembly doc
+    End If
+
+    ' Ozet
+    Dim summary As String
+    summary = "OZET" & vbCrLf & _
+              "  Rebuild hatasi       : " & totErr & vbCrLf & _
+              "  Rebuild uyarisi      : " & totWarn & vbCrLf & _
+              "  Sketch sorunu        : " & totSketch & vbCrLf & _
+              "  Diger (malzeme, ozellik, bilesen) : " & totOther & vbCrLf & _
+              "  Kontrol edilen belge : " & checkedDocs.Count
+    rep = rep & vbCrLf & String(70, "=") & vbCrLf & summary & vbCrLf
+
+    ' Raporu yaz ve ac
+    Dim outPath As String, ts As Object
+    If doc.GetPathName <> "" Then
+        outPath = fso.BuildPath(fso.GetParentFolderName(doc.GetPathName), fso.GetBaseName(doc.GetPathName) & "_Kontrol.txt")
+    Else
+        outPath = fso.BuildPath(Environ("TEMP"), "ModelKontrol.txt")
+    End If
+    On Error Resume Next
+    Set ts = fso.CreateTextFile(outPath, True, True)
+    If ts Is Nothing Then
+        outPath = fso.BuildPath(Environ("TEMP"), "ModelKontrol.txt")
+        Set ts = fso.CreateTextFile(outPath, True, True)
+    End If
+    ts.Write rep
+    ts.Close
+    On Error GoTo 0
+
+    Dim icon As Long
+    If totErr + totSketch + totOther + totWarn = 0 Then icon = vbInformation Else icon = vbExclamation
+    If MsgBox(summary & vbCrLf & vbCrLf & "Rapor: " & outPath & vbCrLf & vbCrLf & "Rapor acilsin mi?", _
+              vbYesNo + icon, TTL) = vbYes Then
+        CreateObject("WScript.Shell").Run "notepad.exe """ & outPath & """", 1, False
+    End If
+End Sub
+
+' ================= Belge kontrolu =================
+Sub CheckDoc(doc As Object, isTop As Boolean)
+    Dim key As String
+    key = LCase(doc.GetPathName)
+    If key = "" Then key = LCase(doc.GetTitle)
+    If checkedDocs.Exists(key) Then Exit Sub
+    checkedDocs.Add key, 1
+
+    Dim isAsm As Boolean, sec As String
+    isAsm = (doc.GetType = swDocASSEMBLY)
+
+    Dim errLines As String, warnLines As String, skLines As String, supLines As String, otherLines As String
+    Dim nErr As Long, nWarn As Long, nSk As Long, nSup As Long, nOther As Long
+
+    ' --- Rebuild hatalari ---
+    Dim feats As Variant, codes As Variant, warns As Variant, i As Long, fn As String
+    On Error Resume Next
+    doc.Extension.GetWhatsWrong feats, codes, warns
+    On Error GoTo 0
+    If IsArray(feats) Then
+        For i = 0 To UBound(feats)
+            fn = "?"
+            On Error Resume Next
+            fn = feats(i).Name
+            On Error GoTo 0
+            If CBool(warns(i)) Then
+                nWarn = nWarn + 1
+                AddLine warnLines, nWarn, fn & "  (kod " & codes(i) & ")"
+            Else
+                nErr = nErr + 1
+                AddLine errLines, nErr, fn & "  (kod " & codes(i) & ")"
+            End If
+        Next
+    End If
+
+    ' --- Ozellik agaci: sketch durumu, bastirilmis ---
+    Dim f As Object, sf As Object
+    Dim fSup As Boolean
+    Set f = doc.FirstFeature
+    Do While Not f Is Nothing
+        CheckFeature f, skLines, nSk, supLines, nSup, isAsm
+        fSup = False
+        On Error Resume Next
+        fSup = f.IsSuppressed
+        On Error GoTo 0
+        If Not fSup Then
+            Set sf = f.GetFirstSubFeature
+            Do While Not sf Is Nothing
+                CheckFeature sf, skLines, nSk, supLines, nSup, isAsm
+                Set sf = sf.GetNextSubFeature
+            Loop
+        End If
+        Set f = f.GetNextFeature
+    Loop
+
+    ' --- Malzeme ---
+    Dim db As String, mat As String, cfgName As String
+    cfgName = doc.GetActiveConfiguration.Name
+    If Not isAsm Then
+        db = ""
+        mat = ""
+        On Error Resume Next
+        mat = doc.GetMaterialPropertyName2(cfgName, db)
+        On Error GoTo 0
+        If Trim(mat) = "" Then
+            nOther = nOther + 1
+            AddLine otherLines, nOther, "Malzeme atanmamis (" & cfgName & ")"
+        End If
+    End If
+
+    ' --- Ozellikler ---
+    If CHECK_PROPS Then
+        Dim req As Variant, pv As String
+        req = Split(ReqProps(isAsm), ";")
+        For i = 0 To UBound(req)
+            pv = PropValue(doc, CStr(req(i)), "")
+            If pv = "" Then pv = PropValue(doc, CStr(req(i)), cfgName)
+            If pv = "" Then
+                nOther = nOther + 1
+                AddLine otherLines, nOther, "Ozellik eksik ya da bos: " & req(i)
+            End If
+        Next
+    End If
+
+    ' --- Rapora ekle ---
+    sec = vbCrLf & "[" & IIf(isAsm, "MONTAJ", "PARCA") & "] " & doc.GetTitle & "   (konf: " & cfgName & ")" & vbCrLf
+    If nErr + nWarn + nSk + nOther = 0 Then
+        sec = sec & "  Sorun yok." & vbCrLf
+    Else
+        If nErr > 0 Then sec = sec & "  REBUILD HATASI (" & nErr & "):" & vbCrLf & errLines
+        If nWarn > 0 Then sec = sec & "  Rebuild uyarisi (" & nWarn & "):" & vbCrLf & warnLines
+        If nSk > 0 Then sec = sec & "  Sketch sorunu (" & nSk & "):" & vbCrLf & skLines
+        If nOther > 0 Then sec = sec & "  Diger (" & nOther & "):" & vbCrLf & otherLines
+    End If
+    If REPORT_SUPPRESSED And nSup > 0 Then sec = sec & "  Bilgi - bastirilmis ozellik (" & nSup & "):" & vbCrLf & supLines
+
+    ' Sorunsuz alt parcalari rapora kalabalik etmesin diye tek satir yaz
+    If Not isTop And nErr + nWarn + nSk + nOther = 0 And nSup = 0 Then
+        sec = vbCrLf & "[" & IIf(isAsm, "MONTAJ", "PARCA") & "] " & doc.GetTitle & " - sorun yok" & vbCrLf
+    End If
+    rep = rep & sec
+
+    totErr = totErr + nErr
+    totWarn = totWarn + nWarn
+    totSketch = totSketch + nSk
+    totOther = totOther + nOther
+End Sub
+
+Sub CheckFeature(f As Object, skLines As String, nSk As Long, supLines As String, nSup As Long, isAsm As Boolean)
+    Dim t As String, sup As Boolean, sk As Object, st As Long
+    t = f.GetTypeName2
+    sup = False
+    On Error Resume Next
+    sup = f.IsSuppressed
+    On Error GoTo 0
+
+    If sup Then
+        ' Montajda bilesenler ayrica raporlanir
+        If t <> "Reference" And t <> "MateGroup" Then
+            nSup = nSup + 1
+            AddLine supLines, nSup, f.Name & "  [" & t & "]"
+        End If
+        Exit Sub
+    End If
+
+    If t = "ProfileFeature" Or t = "3DProfileFeature" Then
+        Set sk = Nothing
+        On Error Resume Next
+        Set sk = f.GetSpecificFeature2
+        st = 0
+        If Not sk Is Nothing Then st = sk.GetConstrainedStatus
+        On Error GoTo 0
+        Select Case st
+            Case swUnderConstrained
+                nSk = nSk + 1
+                AddLine skLines, nSk, f.Name & "  - tam tanimli degil"
+            Case swOverConstrained
+                nSk = nSk + 1
+                AddLine skLines, nSk, f.Name & "  - FAZLA tanimli"
+            Case swNoSolution, swInvalidSolution
+                nSk = nSk + 1
+                AddLine skLines, nSk, f.Name & "  - cozum yok / gecersiz"
+        End Select
+    End If
+End Sub
+
+' ================= Montaj =================
+Sub CheckAssembly(asm As Object)
+    Dim comps As Variant, i As Long, c As Object, nm As String
+    Dim floatLines As String, supLines As String, lwLines As String
+    Dim nFloat As Long, nSup As Long, nLw As Long
+
+    comps = asm.GetComponents(True)
+    If IsArray(comps) Then
+        For i = 0 To UBound(comps)
+            Set c = comps(i)
+            nm = c.Name2
+            If c.IsSuppressed Then
+                nSup = nSup + 1
+                AddLine supLines, nSup, nm
+            ElseIf Not c.IsFixed Then
+                Dim st As Long
+                st = 0
+                On Error Resume Next
+                st = c.GetConstrainedStatus
+                On Error GoTo 0
+                If st = swUnderConstrained Then
+                    nFloat = nFloat + 1
+                    AddLine floatLines, nFloat, nm
+                End If
+            End If
+        Next
+    End If
+
+    Dim sec As String
+    sec = vbCrLf & "[MONTAJ BILESENLERI] " & asm.GetTitle & vbCrLf
+    If nFloat > 0 Then sec = sec & "  Serbest / eksik bagli bilesen (" & nFloat & "):" & vbCrLf & floatLines
+    If nSup > 0 Then sec = sec & "  Bilgi - bastirilmis bilesen (" & nSup & "):" & vbCrLf & supLines
+    If nFloat = 0 And nSup = 0 Then sec = sec & "  Tum ust seviye bilesenler sabit ya da tam bagli." & vbCrLf
+    totOther = totOther + nFloat
+
+    ' Alt parca ve montajlar
+    If CHECK_PARTS_IN_ASM Then
+        Dim allc As Variant, md As Object, p As String, seen As Object
+        Set seen = CreateObject("Scripting.Dictionary")
+        allc = asm.GetComponents(False)
+        If IsArray(allc) Then
+            For i = 0 To UBound(allc)
+                Set c = allc(i)
+                If Not c.IsSuppressed Then
+                    p = LCase(c.GetPathName)
+                    If p <> "" And Not seen.Exists(p) Then
+                        seen.Add p, 1
+                        Set md = Nothing
+                        On Error Resume Next
+                        Set md = c.GetModelDoc2
+                        On Error GoTo 0
+                        If md Is Nothing Then
+                            nLw = nLw + 1
+                            AddLine lwLines, nLw, fso.GetFileName(c.GetPathName)
+                        End If
+                    End If
+                End If
+            Next
+        End If
+        If nLw > 0 Then sec = sec & "  Hafif (lightweight) - kontrol edilemedi (" & nLw & "), cozumleyip (resolve) tekrar calistir:" & vbCrLf & lwLines
+        rep = rep & sec
+
+        If IsArray(allc) Then
+            For i = 0 To UBound(allc)
+                Set c = allc(i)
+                If Not c.IsSuppressed Then
+                    Set md = Nothing
+                    On Error Resume Next
+                    Set md = c.GetModelDoc2
+                    On Error GoTo 0
+                    If Not md Is Nothing Then CheckDoc md, False
+                End If
+            Next
+        End If
+    Else
+        rep = rep & sec
+    End If
+End Sub
+
+' ================= Yardimcilar =================
+Function PropValue(doc As Object, nm As String, cfg As String) As String
+    Dim cpm As Object, v As String, r As String, wr As Boolean
+    PropValue = ""
+    On Error Resume Next
+    Set cpm = doc.Extension.CustomPropertyManager(cfg)
+    If cpm Is Nothing Then Exit Function
+    cpm.Get5 nm, False, v, r, wr
+    On Error GoTo 0
+    PropValue = Trim(r)
+    If PropValue = "" Then PropValue = Trim(v)
+End Function
+
+Sub AddLine(lines As String, n As Long, txt As String)
+    If n <= MAX_LINES Then
+        lines = lines & "    - " & txt & vbCrLf
+    ElseIf n = MAX_LINES + 1 Then
+        lines = lines & "    ... (devami var)" & vbCrLf
+    End If
+End Sub

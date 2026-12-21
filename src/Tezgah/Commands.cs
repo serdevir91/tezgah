@@ -35,11 +35,11 @@ namespace Tezgah
 
             void T(string title, CmdKind kind, string hint, string icon) =>
                 l.Add(new CmdDef { Title = title, Hint = hint, Group = ToolGroup, Kind = kind, IconText = icon });
-            T("Ayarlar", CmdKind.Settings, "Tüm makro ayarları, makro ekleme ve yapay zeka bağlantısı tek pencerede", "⚙");
-            T("AI bağlantısı", CmdKind.Ai, "Claude, Codex ve diğer yapay zekaları SOLIDWORKS'e bağlar", "AI");
-            T("Öz-test", CmdKind.SelfTest, "Eklentinin durumunu denetler ve rapor yazar", "?");
-            T("Kayıt dosyası", CmdKind.OpenLog, "Eklenti kayıt dosyasını açar", "LOG");
-            T("Hakkında", CmdKind.About, "Sürüm bilgisi", "i");
+            T("Settings", CmdKind.Settings, "All macro settings, adding macros and the AI connection in one window", "⚙");
+            T("AI connection", CmdKind.Ai, "Connects Claude, Codex and other AI assistants to SOLIDWORKS", "AI");
+            T("Self-test", CmdKind.SelfTest, "Checks the add-in and writes a report", "?");
+            T("Log file", CmdKind.OpenLog, "Opens the add-in log file", "LOG");
+            T("About", CmdKind.About, "Version info", "i");
 
             var groups = new List<string>();
             foreach (string g in Catalog.BuiltInGroupOrder) if (l.Any(c => c.Group == g)) groups.Add(g);
@@ -59,7 +59,7 @@ namespace Tezgah
                              .Where(w => char.IsLetterOrDigit(w[0])).ToList();
             if (words.Count == 0) return "M";
             string s = words.Count == 1 ? words[0].Substring(0, System.Math.Min(2, words[0].Length)) : "" + words[0][0] + words[1][0];
-            return s.ToUpper(new System.Globalization.CultureInfo("tr-TR"));
+            return s.ToUpperInvariant();
         }
     }
 }

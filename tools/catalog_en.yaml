@@ -1,0 +1,212 @@
+# English text and ribbon groups for the TEZGAH catalog.
+# tools/sync_macros.py merges this over montaj_editor/macros/catalog.yaml (Turkish, also read by the
+# Python app) and writes macros/catalog.json. Keys, types, defaults and choice VALUES come from
+# catalog.yaml; only display text (title, description, label, help, choice labels) and group come from here.
+# `extra:` lists own-window macros from montaj_editor/macros/extra/ (no job-file support, no params).
+
+macros:
+  MalzemeAta.swb:
+    group: Properties
+    title: Assign material
+    description: Assigns the chosen material to parts that have none. Parts that already have a material are left alone.
+    params:
+      SCOPE: {label: Scope, choices: {folder: Parts in folder, active: Open part}}
+      FOLDER: {label: Folder}
+      MATERIAL: {label: Material name, help: "Exactly as named in the SOLIDWORKS library (e.g. AISI 304)"}
+      DB: {label: Library, help: Empty = first match}
+
+  TopluOzellik.swb:
+    group: Properties
+    title: Batch properties
+    description: Writes Material, Weight, procurement type (TeminSekli, detected from geometry) and Quantity to every part and assembly.
+    params:
+      OPT.FOLDER: {label: Folder}
+      OPT.ASM: {label: Main assembly (for quantity)}
+      OPT.SUBFOLDERS: {label: Include subfolders}
+      OPT.CFGMODE: {label: Configuration properties, choices: {all: All configurations, active: Active only, none: None}}
+      OPT.OVERWRITE: {label: Overwrite filled procurement values}
+      OPT.KEEPHAZIR: {label: Keep manually entered "Hazir Alim" (purchased)}
+      OPT.PROFIL: {label: "Profile parts (IPE, UPN, box, tube)", choices: {hazir: Purchased (Hazir Alim), kaynak: Welded fabrication (Kaynakli Imalat)}}
+      OPT.ONLYUSED: {label: Skip parts not used in the main assembly}
+      OPT.ADET: {label: Write quantity}
+      OPT.DRYRUN: {label: Dry run (writes nothing)}
+      OPT.REPORT: {label: Report file}
+
+  OtomatikTeknikResim.swb:
+    group: Drawings
+    title: Auto drawings
+    description: Creates drawings of parts and assemblies with your own template.
+    params:
+      FOLDER: {label: Folder}
+      TEMPLATE: {label: Drawing template (.drwdot)}
+
+  OlcuEkle.swb:
+    group: Drawings
+    title: Add dimensions
+    description: Adds tidy dimensions to drawings that have none.
+    params:
+      FOLDER: {label: Folder}
+
+  TopluPDF.swb:
+    group: Drawings
+    title: Batch PDF
+    description: Saves drawings as PDF (up-to-date PDFs are skipped).
+    params:
+      SCOPE: {label: Scope, choices: {folder: Drawings in folder, active: Open drawing}}
+      FOLDER: {label: Folder}
+
+  OtomatikPatlatma.swb:
+    group: Assembly
+    title: Auto explode
+    description: Explodes assemblies in real disassembly order; large assemblies are split into stages.
+    params:
+      OPT.SCOPE: {label: Scope, choices: {active: Main assembly, folder: All assemblies in folder}}
+      OPEN: {label: Main assembly, help: Opened in SOLIDWORKS when the scope is the main assembly}
+      OPT.FOLDER: {label: Folder}
+      OPT.SUBASM: {label: Explode subassemblies too}
+      OPT.MODE: {label: Direction, choices: {mate: From mates, geom: From geometry only}}
+      OPT.STAGEMAX: {label: Stage limit (components)}
+      OPT.DRYRUN: {label: Dry run}
+      OPT.REPORT: {label: Report file}
+
+  PatlatmaResmi.swb:
+    group: Assembly
+    title: Exploded drawing (BOM + balloons)
+    description: Creates the exploded-view drawing of an assembly with BOM and balloons.
+    params:
+      OPT.SCOPE: {label: Scope, choices: {active: Main assembly, folder: All assemblies in folder}}
+      OPEN: {label: Main assembly}
+      OPT.FOLDER: {label: Folder}
+      OPT.TEMPLATE: {label: Drawing template (.drwdot)}
+      OPT.BOMTYPE: {label: BOM type, choices: {"2": Top level only, "1": Parts only, "3": Indented}}
+      OPT.OVERWRITE: {label: Overwrite existing drawing}
+      OPT.REPORT: {label: Report file}
+
+  GorselAktar.swb:
+    group: Assembly
+    title: Export images and BOM
+    description: Exports images of the assembly, its explode stages and every part with a manifest.tsv (BOM).
+    params:
+      SCOPE: {label: Scope, choices: {file: Main assembly file, active: Assembly open in SOLIDWORKS}}
+      ASM: {label: Main assembly}
+      OUT: {label: Output folder, help: Empty = <assembly>_Gorseller next to the assembly}
+      STAGES: {label: Explode / stage images}
+      PARTS: {label: Part images}
+
+  KaynakCentik.swb:
+    group: Sheet / Profile
+    title: Weld tabs and slots
+    description: Cuts tab-and-slot joints at profile joints of the open weldment. The butting profile gets the tab, the profile it rests on gets the slot.
+    params:
+      OPT.PROFILE: {label: Only these profiles, help: "Empty = all. Example: 40x40x2;30x30x2"}
+      OPT.TABW: {label: Tab width (mm), help: "0 = automatic (40% of the wall, max 25 mm)"}
+      OPT.TABN: {label: Tabs per wall}
+      OPT.TABLEN: {label: Tab length (mm), help: 0 = wall thickness of the slotted profile}
+      OPT.CLR: {label: Slot clearance (mm)}
+      OPT.MARGIN: {label: Edge margin (mm)}
+      OPT.WALLS: {label: Walls, choices: {all: All walls that fit, along: Along the slotted profile, across: Across the slotted profile}}
+      OPT.MEMBERS: {label: Structural members only}
+      OPT.DRYRUN: {label: Dry run (changes nothing)}
+      OPT.REPORT: {label: Report file}
+
+  SacDWG.swb:
+    group: Sheet / Profile
+    title: Sheet metal DWG (laser)
+    description: Saves flat patterns of sheet metal parts as DWG/DXF for laser cutting in one go, with thickness folders and a cut list.
+    params:
+      OPT.SCOPE: {label: Scope, choices: {active: Main assembly, folder: All parts in folder}}
+      OPEN: {label: Main assembly, help: Opened in SOLIDWORKS when the scope is the main assembly}
+      OPT.FOLDER: {label: Folder}
+      OPT.SUBFOLDERS: {label: Include subfolders}
+      OPT.FORMAT: {label: File type}
+      OPT.GROUP: {label: Subfolders, choices: {thk: By thickness, thkmat: Thickness + material, none: None}}
+      OPT.NAMETHK: {label: Thickness in file name}
+      OPT.NAMEQTY: {label: Quantity in file name}
+      OPT.BENDLINES: {label: Bend lines}
+      OPT.BENDPDF: {label: PDF drawing of bent parts}
+      OPT.CSV: {label: Cut list (CSV)}
+      OPT.REPORT: {label: Report file}
+
+  ProfilAyir.swb:
+    group: Sheet / Profile
+    title: Split profiles (SLDPRT + STEP)
+    description: Saves every profile of a weldment as separate SLDPRT and STEP files named by size and length (Kutu_20x20x2_L450_4adet) and writes a profile list.
+    params:
+      OPT.SCOPE: {label: Scope, choices: {active: Open part/assembly, folder: All parts in folder}}
+      OPEN: {label: Main assembly, help: Opened in SOLIDWORKS when the scope is the open document; for a single weldment part run the macro from SOLIDWORKS}
+      OPT.FOLDER: {label: Folder}
+      OPT.SAVEPRT: {label: Save SLDPRT}
+      OPT.SAVESTEP: {label: Save STEP}
+      OPT.SPLIT: {label: SLDPRT/STEP in separate folders}
+      OPT.NAMETYPE: {label: Type in file name}
+      OPT.NAMEMAT: {label: Material in file name}
+      OPT.NAMEQTY: {label: Quantity in file name}
+      OPT.ALIGN: {label: Lay along the X axis}
+      OPT.CSV: {label: Profile list (CSV)}
+      OPT.REPORT: {label: Report file}
+
+  LamaAyir.swb:
+    group: Sheet / Profile
+    title: Split parts by keyword (SLDPRT + STEP)
+    description: Saves the specific parts and bodies whose name contains a keyword (e.g. bracket;attachment) as separate SLDPRT and STEP files named by size and length (Bracket_10x5_S235JR_L250_4adet) in an Ayrilan_Parcalar folder, and writes a part list.
+    params:
+      OPT.SCOPE: {label: Scope, choices: {active: Open part/assembly, folder: All parts in folder}}
+      OPEN: {label: Main assembly, help: Opened in SOLIDWORKS when the scope is the open document}
+      OPT.FOLDER: {label: Folder}
+      OPT.LAMAKEY: {label: Keyword, help: "Parts or bodies whose name contains this word are split out (case-insensitive). Separate several with semicolons (bracket;attachment). The first word starts the file name."}
+      OPT.SAVEPRT: {label: Save SLDPRT}
+      OPT.SAVESTEP: {label: Save STEP}
+      OPT.SPLIT: {label: SLDPRT/STEP in separate folders}
+      OPT.NAMEMAT: {label: Material in file name}
+      OPT.NAMEQTY: {label: Quantity in file name}
+      OPT.ALIGN: {label: Lay along the X axis}
+      OPT.CSV: {label: Part list (CSV)}
+      OPT.REPORT: {label: Report file}
+
+  LamaDWG.swb:
+    group: Sheet / Profile
+    title: Flat bar DWG (laser)
+    description: Saves laser-cut DWG/DXF files (wide face, outline + holes, 1:1) of flat bars whose name contains the keyword, named by size and length (Lama_20x5_S235JR_L250_4adet.dwg), with a list.
+    params:
+      OPT.SCOPE: {label: Scope, choices: {active: Open part/assembly, folder: All parts in folder}}
+      OPEN: {label: Main assembly, help: Opened in SOLIDWORKS when the scope is the open document}
+      OPT.FOLDER: {label: Folder}
+      OPT.LAMAKEY: {label: Keyword, help: "Parts or bodies whose name contains this word are exported; separate several with semicolons (lama;bracket)"}
+      OPT.FORMAT: {label: File type}
+      OPT.SECDIR: {label: Subfolder per size}
+      OPT.NAMEMAT: {label: Material in file name}
+      OPT.NAMEQTY: {label: Quantity in file name}
+      OPT.SAVEPRT: {label: Also save SLDPRT}
+      OPT.SAVESTEP: {label: Also save STEP}
+      OPT.CSV: {label: List (CSV)}
+      OPT.REPORT: {label: Report file}
+
+extra:
+  - file: DXFCikart.swb
+    group: Sheet / Profile
+    title: Sheet metal DXF (flat patterns)
+    description: Saves flat patterns of the open sheet metal part, all sheet metal parts of the open assembly, or a folder as DXF for laser cutting, with quantity in the file name.
+  - file: HamOlcu.swb
+    group: Design tools
+    title: Stock size
+    description: Calculates the exact bounding size (length x width x thickness) of a part, optionally with machining allowance, and writes it as a property.
+  - file: OlcuBagla.swb
+    group: Design tools
+    title: Link dimensions
+    description: Creates an equation between selected dimensions so changing one updates the other. Select the dimensions with Ctrl first.
+  - file: OlcuAdlandir.swb
+    group: Design tools
+    title: Name dimensions
+    description: Gives selected dimensions meaningful names (D1@Sketch1 -> width@Sketch1) so equations and design tables are readable.
+  - file: ModelKontrol.swb
+    group: Design tools
+    title: Model check
+    description: Checks the open part or assembly for design mistakes and writes a report. Run it before drawings, PDM check-in or a revision.
+  - file: ResimKontrol.swb
+    group: Drawings
+    title: Drawing check (Excel)
+    description: Scans every part and subassembly of the open assembly and lists in Excel whether a drawing exists and a material is assigned, with the procurement type.
+  - file: MontajFoto.swb
+    group: Assembly
+    title: Assembly photos
+    description: Takes PNG images of every assembly and part of the open main assembly in one run, with folders per assembly and a list for assembly documents. Output goes to <assembly>_Foto next to the assembly.

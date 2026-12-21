@@ -1,0 +1,2676 @@
+' MontajFoto.swb
+' Acik ana montajdaki TUM montajlarin ve TUM parcalarin fotograflarini tek calistirmada alir,
+' montaja gore klasorler ve montaj dokumanina yetecek listeyi yazar.
+'
+' Cikti (CIKTI_KLASORU altinda):
+'   <MontajNo> - <Ad>\                              ana montaj ve her derinlikteki her alt montaj icin bir klasor
+'       <MontajNo> - <Ad> (izometrik).png           montajin kendi resmi
+'       <MontajNo> - <Ad> (patlatilmis).png         montajda patlatma gorunumu VARSA (yenisi olusturulmaz)
+'       <ParcaNo> - <Ad>.png                        montajin DOGRUDAN her bileseni (ad yoksa <ParcaNo>.png)
+'       <tanim>.png                                 hirdavat, orn. "DIN 912 M12 x 40.png"
+'   _MontajFoto_liste.csv   sekmeyle ayrilmis, Unicode. Her montaj icin once kendi satiri, sonra bilesenleri
+'                           parca numarasina gore sirali, hirdavat en sonda. Montaj bittikce yazilir.
+'   _MontajFoto_log.txt     acilamayan / resmi alinamayan her dosya.
+'
+' Nasil calisir:
+'   1. Tarama: ana montajin bilesen agaci okunur (pencere acilmaz), liste ve klasor adlari cikarilir.
+'   2. Resim: her dosya+konfigurasyon YALNIZCA BIR KEZ acilip cekilir, diger klasorlere kopyalanir.
+'      Var olan resim yeniden cekilmez (VAR_OLANI_ATLA): makro kaldigi yerden devam eder.
+'
+' Kurallar:
+'   - Resim alinirken gizli ogeler de gorunur: montajda gizlenmis (Hide) bilesenler ve parcalarda gizlenmis
+'     govdeler cekim sirasinda gecici olarak gosterilir, cekimden sonra eski haline doner.
+'     Duzlem, eksen, orijin, eskiz gibi referans ogeleri resimde gorunmez (Hide All Types).
+'   - Bastirilmis (suppressed) proje bilesenleri listeye ve fotografa girmez.
+'     Istisna: bastirilmis Toolbox hirdavati "bastirilmis" notuyla listeye girer, resmi dosyasi acilarak alinir.
+'   - Hazir Alim (TeminSekli) ve Toolbox montajlarinin icine girilmez, tek parca sayilir.
+'   - Zarf (envelope) bilesenler listelenmez.
+'   - Hicbir model kaydedilmez. Yalnizca makronun actigi pencereler kapatilir.
+'
+' Sistem ayarlari: cekim icin arka plan duz beyaz yapilir, uclu eksen (triad) gizlenir. Asil degerler
+'   kayit defterine (SWMacros\MontajFoto) yazilir ve sonda, hata ve iptalde de, geri yuklenir.
+'   Makro yarida kesildiyse (SolidWorks kapandi, Stop'a basildi) bir sonraki calistirmada ONCE bu bekleyen
+'   geri yukleme yapilir.
+'
+' Iptal: Esc (ilerleme cubugu). Yedek yol: cikti klasorune _DUR.txt adinda bos bir dosya koy.
+' Calistirma: ana montaji ac (tam cozulmus) > Tools > Macro > Run > dosya turu *.swb > bu dosya.
+
+Option Explicit
+
+' ===== AYARLAR =====
+' Cikti klasoru. Turkce harfler TR() kodlariyla: {i} {I} {s} {S} {g} {G} {c} {C} {o} {O} {u} {U}
+Const CIKTI_KLASORU As String = ""   ' bos = ana montajin yaninda <montaj adi>_Foto klasoru
+Const VAR_OLANI_ATLA As Boolean = True           ' True: var olan resim yeniden cekilmez (kaldigi yerden devam)
+Const RESIM_YUKSEKLIK As Long = 1500             ' cekim yuksekligi (piksel); genislik gorunum oranindan hesaplanir
+Const GORUNUM_MODU As Long = 5                   ' 5 = golgeli + kenarlar, 4 = golgeli
+Const BEYAZ_KENARI_KIRP As Boolean = True        ' modelin cevresindeki bos beyaz alan kirpilir
+Const KENAR_PAYI As Double = 0.03                ' kirpmadan sonra birakilan bosluk (uzun kenarin orani)
+Const EN_BUYUK_KENAR As Long = 0                 ' PNG'nin uzun kenari en fazla bu kadar piksel; 0 = kucultme yok
+Const GIZLI_BILESENLERI_GOSTER As Boolean = True ' montajda gizlenmis bilesenler cekimde gosterilir
+Const GIZLI_GOVDELERI_GOSTER As Boolean = True   ' parcada gizlenmis kati govdeler cekimde gosterilir
+Const MONTAJDA_GIZLI_GOVDELER As Boolean = True  ' montaj resimlerinde de parcalarin gizli govdeleri gosterilir
+Const GIZLI_YUZEY_GOVDELERI As Boolean = False   ' True: gizli yuzey (surface) govdeleri de gosterilir
+Const BASTIRILMIS_HIRDAVAT As Boolean = True     ' bastirilmis Toolbox hirdavati listeye ve fotografa girer
+Const HAZIR_ALIM_ICINE_GIR As Boolean = False    ' True: Hazir Alim montajlarin da icine girilir
+Const TOOLBOX_ICINE_GIR As Boolean = False       ' True: Toolbox montajlarinin da icine girilir
+Const PATLATMA_RESMI As Boolean = True           ' patlatma gorunumu olan montajda (patlatilmis) resmi
+Const TUM_PATLATMALAR As Boolean = False         ' True: ilk patlatma yerine hepsi (patlatilmis 2, 3 ...)
+Const PATLATMA_CIZGILERI As Boolean = True       ' patlatilmis resimde patlatma (montaj) cizgileri gorunur
+Const PATLATMA_CIZGISI_EKLE As Long = 1          ' 0 = ekleme, 1 = gorunuste cizgi YOKSA sade cizgi ekle, 2 = her zaman ekle
+                                                 ' (gecici eskiz; cekimden sonra silinir. Ayni parcadan ayni yone ayni
+                                                 '  kadar cekilmis birden fazla varsa yalnizca birine cizgi konur)
+Const KONUM_RESMI As Boolean = False             ' True: her alt montaj icin ust montajdaki yeri (konum) resmi
+Const KUTLE_HESAPLA As Boolean = True            ' Kutle (kg) sutunu
+Const PARCA_NO_OZELLIKTEN As Boolean = False     ' False: parca no = dosya adi. True: once ParcaNo ozelligi
+Const TOOLBOX_KLASORLERI As String = "\copiedparts\;\toolbox\;solidworks data"   ' yolunda bunlar gecen dosya hirdavattir
+Const VARSAYILAN_TEMIN_ADI As String = "TeminSekli"
+Const BEYAZ_ESIK As Long = 248                   ' kirpma: bundan koyu piksel model sayilir
+Const MAX_DERINLIK As Long = 25
+
+' ===== SABITLER =====
+Const BASLIK As String = "MontajFoto"
+Const REG_APP As String = "SWMacros"
+Const REG_SEC As String = "TopluOzellik"         ' TopluOzellik ayarlari (TeminSekli ozellik adi buradan okunur)
+Const REG_FOTO As String = "MontajFoto"          ' bekleyen sistem ayari geri yuklemesi
+Const CSV_ADI As String = "_MontajFoto_liste"
+Const LOG_ADI As String = "_MontajFoto_log.txt"
+Const DUR_DOSYASI As String = "_DUR.txt"
+Const SUF_ISO As String = " (izometrik)"
+Const SUF_PAT As String = " (patlat{i}lm{i}{s}"
+Const SUF_KONUM As String = " (konum)"
+Const WIA_PNG As String = "{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}"
+Const GECICI_ESKIZ As String = "MontajFoto_gecici_cizgi"
+Const CIZGI_ESIK As Double = 0.0005              ' m; bundan az yer degistiren bilesen "tasinmamis" sayilir
+
+Const swDocPART As Long = 1
+Const swDocASSEMBLY As Long = 2
+Const swOpenDocOptions_Silent As Long = 1
+Const swOpenDocOptions_ReadOnly As Long = 2
+Const swDontRebuildActiveDoc As Long = 1
+Const swWindowMaximized As Long = 1
+Const swIsometricView As Long = 7
+Const swViewDisplayMode_Shaded As Long = 4
+Const swViewDisplayHideAllTypes As Long = 198
+Const swDisplaySketches As Long = 196
+Const swDisplayReferenceTriad As Long = 205
+Const swColorsBackgroundAppearance As Long = 305
+Const swSystemColorsViewportBackground As Long = 99
+Const swComponentSuppressed As Long = 0
+Const swComponentHidden As Long = 0
+Const swComponentVisible As Long = 1
+Const swThisConfiguration As Long = 1
+Const swUpdateProgressError_UserCancel As Long = 2
+Const swSolidBody As Long = 0
+Const swSheetBody As Long = 1
+
+' Tur
+Const T_MONTAJ As Long = 0
+Const T_PARCA As Long = 1
+Const T_HIRDAVAT As Long = 2
+
+' Bilesen kaydi alanlari
+Const I_TUR As Long = 0
+Const I_YOL As Long = 1
+Const I_KONF As Long = 2
+Const I_NO As Long = 3
+Const I_AD As Long = 4
+Const I_ADET As Long = 5
+Const I_TEMIN As Long = 6
+Const I_MALZ As Long = 7
+Const I_KUTLE As Long = 8      ' kg; -1 = yok
+Const I_NOT As Long = 9
+Const I_SUPN As Long = 10      ' bastirilmis adet
+Const I_HIDN As Long = 11      ' gizli adet
+Const I_BOMN As Long = 12      ' BOM'dan haric adet
+Const I_DOSYA As Long = 13     ' klasordeki dosya adi (uzantisiz)
+Const I_INER As Long = 14      ' icine girilen alt montaj
+Const I_ISASM As Long = 15     ' dosya montaj mi
+Const I_KNOT As Long = 16      ' kutle notu
+Const I_SON As Long = 16
+
+' Montaj kaydi alanlari
+Const A_YOL As Long = 0
+Const A_KONF As Long = 1
+Const A_NO As Long = 2
+Const A_AD As Long = 3
+Const A_KLASOR As Long = 4
+Const A_TEMIN As Long = 5
+Const A_KUTLE As Long = 6
+Const A_KNOT As Long = 7
+Const A_PATLAMA As Long = 8    ' patlatma gorunumu adlari (dizi) ya da Empty
+Const A_NOT As Long = 9
+Const A_SON As Long = 9
+
+Dim swApp As Object
+Dim fso As Object
+Dim P_TEMIN As String     ' TeminSekli ozellik adi
+Dim T_HAZIR As String     ' "Hazir Alim" degeri
+Dim P_AD As String        ' "Parca Adi" ozellik adi
+Dim P_NO As String        ' "ParcaNo" ozellik adi
+Dim outRoot As String
+Dim csvPath As String
+Dim logPath As String
+Dim bmpTmp As String
+Dim rootPrefix As String  ' ana montaj numarasinin on eki, orn. "PRJ_"
+
+Dim asms As Object        ' montaj anahtari -> montaj kaydi
+Dim asmOrder As Collection ' montaj anahtarlari, yazilma sirasiyla
+Dim asmItems As Object    ' montaj anahtari -> sozluk (bilesen anahtari -> bilesen kaydi)
+Dim asmSort As Object     ' montaj anahtari -> sirali bilesen anahtarlari
+Dim infoCache As Object   ' dosya|konf -> ozellik bilgisi
+Dim tbCache As Object     ' dosya -> hirdavat mi
+Dim imgOf As Object       ' resim anahtari -> PNG yolu ("" = alinamadi)
+Dim massMap As Object     ' resim anahtari -> kutle (dogru konfigurasyonda olculen)
+Dim shotDone As Object    ' montaj anahtari -> resimleri islendi
+Dim folderUsed As Object  ' kullanilan klasor adlari
+
+Dim pb As Object
+Dim pbOn As Boolean
+Dim pbPos As Long
+Dim pbMax As Long
+Dim cancelled As Boolean
+Dim scanN As Long
+Dim nRender As Long
+Dim nCopy As Long
+Dim nSkip As Long
+Dim nErr As Long
+Dim nSupSkip As Long
+Dim nShown As Long
+
+Sub main()
+    Dim doc As Object, asm As Object, kids As Variant, cfgName As String, msg As String
+    Dim t0 As Date, it As Variant, rootKey As String, total As Long, b As Boolean, sec As Long
+    Dim k As Variant, fatalTxt As String, errs As Long, rootTitle As String, items As Object
+
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+
+    ' Onceki calistirma yarida kesildiyse sistem ayarlarini once geri yukle
+    If RestoreSettings() Then
+        MsgBox TR("{O}nceki {c}al{i}{s}t{i}rma yar{i}da kesilmi{s}." & vbCrLf & _
+                  "Arka plan ve {u}{c}l{u} eksen ayarlar{i} eski de{g}erlerine geri y{u}klendi."), vbInformation, BASLIK
+    End If
+
+    Set doc = swApp.ActiveDoc
+    If doc Is Nothing Then
+        MsgBox TR("{O}nce foto{g}raflar{i} al{i}nacak ana montaj{i} a{c}."), vbExclamation, BASLIK
+        Exit Sub
+    End If
+    If doc.GetType <> swDocASSEMBLY Then
+        MsgBox TR("A{c}{i}k belge bir montaj de{g}il. Ana montaj{i} a{c}{i}p tekrar {c}al{i}{s}t{i}r."), vbExclamation, BASLIK
+        Exit Sub
+    End If
+    If doc.GetPathName = "" Then
+        MsgBox TR("Montaj hen{u}z kaydedilmemi{s}. {O}nce kaydet, sonra tekrar {c}al{i}{s}t{i}r."), vbExclamation, BASLIK
+        Exit Sub
+    End If
+    b = False
+    On Error Resume Next
+    b = doc.IsOpenedViewOnly
+    On Error GoTo 0
+    If b Then
+        MsgBox TR("Montaj yaln{i}zca g{o}r{u}nt{u}leme (Large Design Review) modunda a{c}{i}k." & vbCrLf & _
+                  "Tam {c}{o}z{u}lm{u}{s} (Resolved) a{c}{i}p tekrar {c}al{i}{s}t{i}r."), vbExclamation, BASLIK
+        Exit Sub
+    End If
+
+    outRoot = TR(CIKTI_KLASORU)
+    If outRoot = "" Then outRoot = fso.BuildPath(fso.GetParentFolderName(doc.GetPathName), fso.GetBaseName(doc.GetPathName) & "_Foto")
+    Do While Right(outRoot, 1) = "\"
+        outRoot = Left(outRoot, Len(outRoot) - 1)
+    Loop
+
+    msg = "Montaj: " & fso.GetFileName(doc.GetPathName) & vbCrLf & _
+          TR("{C}{i}kt{i} klas{o}r{u}: ") & outRoot & vbCrLf & vbCrLf & _
+          TR("Montajdaki t{u}m montaj ve par{c}alar{i}n foto{g}raflar{i} al{i}nacak.") & vbCrLf & _
+          TR("{I}{s}lem uzun s{u}rebilir; s{i}rada SolidWorks'te pencereler a{c}{i}l{i}p kapan{i}r.") & vbCrLf & _
+          TR("Hi{c}bir model kaydedilmez. {I}ptal i{c}in Esc.")
+    If VAR_OLANI_ATLA Then
+        msg = msg & vbCrLf & TR("Var olan resimler yeniden {c}ekilmez (kald{i}{g}{i} yerden devam).")
+    Else
+        msg = msg & vbCrLf & TR("Var olan resimlerin {U}ST{U}NE YAZILIR.")
+    End If
+    msg = msg & vbCrLf & vbCrLf & TR("Ba{s}lans{i}n m{i}?")
+    If MsgBox(msg, vbOKCancel + vbQuestion, BASLIK) <> vbOK Then Exit Sub
+
+    If Not EnsureFolder(outRoot) Then
+        MsgBox TR("{C}{i}kt{i} klas{o}r{u} olu{s}turulamad{i}:") & vbCrLf & outRoot, vbExclamation, BASLIK
+        Exit Sub
+    End If
+
+    LoadNames
+    Set asms = NewDict
+    Set asmOrder = New Collection
+    Set asmItems = NewDict
+    Set asmSort = NewDict
+    Set infoCache = NewDict
+    Set tbCache = NewDict
+    Set imgOf = NewDict
+    Set massMap = NewDict
+    Set shotDone = NewDict
+    Set folderUsed = NewDict
+    cancelled = False
+    scanN = 0: nRender = 0: nCopy = 0: nSkip = 0: nErr = 0: nSupSkip = 0: nShown = 0
+    bmpTmp = fso.BuildPath(Environ("TEMP"), "MontajFoto_tmp.bmp")
+    logPath = fso.BuildPath(outRoot, LOG_ADI)
+    csvPath = ""
+    fatalTxt = ""
+    rootTitle = doc.GetTitle
+    rootPrefix = fso.GetBaseName(doc.GetPathName)
+    If InStr(rootPrefix, "_") > 1 Then
+        rootPrefix = Left(rootPrefix, InStr(rootPrefix, "_"))
+    Else
+        rootPrefix = ""
+    End If
+    If fso.FileExists(fso.BuildPath(outRoot, DUR_DOSYASI)) Then DelFile fso.BuildPath(outRoot, DUR_DOSYASI)
+
+    t0 = Now
+    StartLog doc.GetPathName
+    On Error GoTo Fatal
+
+    ' ---- 1. Tarama (pencere acilmaz)
+    PbStart 100, TR("MontajFoto: montaj taran{i}yor...")
+    Set asm = doc
+    ' Hafif (lightweight) bilesenlerin ozellikleri ve alt bilesenleri okunamaz, once cozulur
+    On Error Resume Next
+    asm.ResolveAllLightWeightComponents False
+    On Error GoTo Fatal
+
+    cfgName = ActiveCfg(doc)
+    rootKey = LCase(doc.GetPathName) & "|" & LCase(cfgName)
+    it = NewItem(doc.GetPathName, cfgName, doc, False, True)
+    AddAsm rootKey, it, doc
+    kids = Empty
+    On Error Resume Next
+    kids = asm.GetComponents(True)
+    On Error GoTo Fatal
+    ScanAsm rootKey, kids, 0
+    PbEnd
+
+    If Not cancelled Then
+        ' ---- 2. Resimler
+        total = 0
+        For Each k In asms.Keys
+            Set items = asmItems(k)
+            total = total + 1 + items.Count
+        Next
+        ApplySettings
+        StartCsv
+        PbStart total, TR("MontajFoto: resimler al{i}n{i}yor...")
+        RenderAll
+    End If
+    GoTo Done
+
+Fatal:
+    fatalTxt = Err.Number & " " & Err.Description
+    Resume Done
+Done:
+    On Error Resume Next
+    RestoreSettings
+    PbEnd
+    DelFile bmpTmp
+    swApp.ActivateDoc3 rootTitle, False, swDontRebuildActiveDoc, errs
+    If fatalTxt <> "" Then
+        nErr = nErr + 1
+        LogLine "HATA makro durdu: " & fatalTxt
+    End If
+    sec = DateDiff("s", t0, Now)
+    LogLine "Bitti. montaj=" & asms.Count & " cekilen=" & nRender & " kopya=" & nCopy & " vardi=" & nSkip & _
+            " hata=" & nErr & " sure=" & sec & " sn" & IIf(cancelled, " (IPTAL)", "")
+    On Error GoTo 0
+
+    msg = ""
+    If fatalTxt <> "" Then msg = TR("Makro beklenmeyen bir hatayla durdu: ") & fatalTxt & vbCrLf & vbCrLf
+    If cancelled Then msg = msg & TR("{I}PTAL ED{I}LD{I}. Tekrar {c}al{i}{s}t{i}r{i}rsan kald{i}{g}{i} yerden devam eder.") & vbCrLf & vbCrLf
+    msg = msg & "Montaj: " & asms.Count & vbCrLf & _
+          TR("{C}ekilen resim: ") & nRender & vbCrLf & _
+          TR("Kopyalanan resim: ") & nCopy & vbCrLf & _
+          TR("Zaten vard{i} (atland{i}): ") & nSkip & vbCrLf & _
+          "Hata: " & nErr & vbCrLf & _
+          TR("S{u}re: ") & (sec \ 60) & " dk " & (sec Mod 60) & " sn" & vbCrLf
+    If nSupSkip > 0 Then msg = msg & TR("Bast{i}r{i}lm{i}{s} oldu{g}u i{c}in al{i}nmayan bile{s}en: ") & nSupSkip & vbCrLf
+    If nShown > 0 Then msg = msg & TR("{C}ekimde ge{c}ici g{o}sterilen gizli {o}{g}e: ") & nShown & vbCrLf
+    If csvPath <> "" Then msg = msg & vbCrLf & "Liste: " & csvPath
+    If nErr > 0 Then msg = msg & vbCrLf & TR("Hatalar: ") & logPath
+    msg = msg & vbCrLf & vbCrLf & TR("Foto{g}raf klas{o}r{u} a{c}{i}ls{i}n m{i}?")
+    If MsgBox(msg, vbYesNo + vbInformation, BASLIK) = vbYes Then
+        On Error Resume Next
+        CreateObject("WScript.Shell").Run "explorer.exe """ & outRoot & """"
+    End If
+End Sub
+
+' ================= TARAMA =================
+' Bir montajin dogrudan bilesenlerini toplar, siralar, dosya adlarini verir; sonra alt montajlara girer
+Sub ScanAsm(ByVal aKey As String, kids As Variant, ByVal depth As Long)
+    Dim items As Object, firstC As Object, used As Object
+    Dim i As Long, n As Long, c As Object, k As Variant, it As Variant
+    Dim sk() As String, ks() As String, ck As String, md As Object, gk As Variant
+
+    Set items = NewDict
+    Set firstC = NewDict
+    asmItems.Add aKey, items
+    asmSort(aKey) = Empty
+    If IsArray(kids) Then
+        For i = LBound(kids) To UBound(kids)
+            If cancelled Then Exit Sub
+            Set c = Nothing
+            On Error Resume Next
+            Set c = kids(i)
+            On Error GoTo 0
+            If Not c Is Nothing Then ScanComp c, items, firstC
+            scanN = scanN + 1
+            If (scanN Mod 40) = 0 Then ScanTick
+        Next
+    End If
+    n = items.Count
+    If n = 0 Then Exit Sub
+
+    ' Sira: proje parcalari parca numarasina gore, sonra digerleri, hirdavat en sonda
+    ReDim sk(1 To n)
+    ReDim ks(1 To n)
+    i = 0
+    For Each k In items.Keys
+        i = i + 1
+        it = items(k)
+        ks(i) = CStr(k)
+        sk(i) = SortKey(it)
+    Next
+    QSort sk, ks, 1, n
+
+    ' Klasordeki dosya adlari (cakisirsa [konfigurasyon] eklenir)
+    Set used = NewDict
+    For i = 1 To n
+        it = items(ks(i))
+        it(I_DOSYA) = UniqueName(used, ItemBase(it), CStr(it(I_KONF)))
+        items(ks(i)) = it
+    Next
+    asmSort(aKey) = ks
+
+    If depth >= MAX_DERINLIK Then Exit Sub
+    For i = 1 To n
+        If cancelled Then Exit Sub
+        ck = ks(i)
+        it = items(ck)
+        If it(I_INER) Then
+            If Not asms.Exists(ck) Then
+                Set c = firstC(ck)
+                Set md = Nothing
+                gk = Empty
+                On Error Resume Next
+                Set md = c.GetModelDoc2
+                gk = c.GetChildren
+                On Error GoTo 0
+                AddAsm ck, it, md
+                ScanAsm ck, gk, depth + 1
+            End If
+        End If
+    Next
+End Sub
+
+Sub ScanComp(c As Object, items As Object, firstC As Object)
+    Dim p As String, cfg As String, sup As Boolean, isTb As Boolean, key As String
+    Dim it As Variant, mdoc As Object, b As Boolean, v As Long, isAsm As Boolean, inf As Variant
+
+    On Error Resume Next
+    p = "": p = c.GetPathName
+    cfg = "": cfg = c.ReferencedConfiguration
+    b = False: b = c.IsEnvelope
+    On Error GoTo 0
+    If p = "" Then Exit Sub
+    If b Then Exit Sub
+
+    sup = IsSup(c)
+    Set mdoc = Nothing
+    If Not sup Then
+        On Error Resume Next
+        Set mdoc = c.GetModelDoc2
+        On Error GoTo 0
+    End If
+    isAsm = (LCase(fso.GetExtensionName(p)) = "sldasm")
+    isTb = IsHardware(p, mdoc)
+    If isTb And isAsm And TOOLBOX_ICINE_GIR Then isTb = False
+    If sup Then
+        ' Bastirilmis proje bileseni alinmaz; bastirilmis hirdavat alinir
+        If Not isTb Then
+            nSupSkip = nSupSkip + 1
+            Exit Sub
+        End If
+        If Not BASTIRILMIS_HIRDAVAT Then Exit Sub
+    End If
+
+    If isTb Then
+        key = "h|" & LCase(Designation(p, cfg))
+    Else
+        key = LCase(p) & "|" & LCase(cfg)
+    End If
+    If items.Exists(key) Then
+        it = items(key)
+        If isTb And Not mdoc Is Nothing Then
+            ' Ilk ornek bastirilmisti, bu yuklu: eksik bilgileri tamamla
+            If it(I_KUTLE) < 0 And it(I_TEMIN) = "" Then
+                inf = ModelInfo(p, cfg, mdoc, True)
+                it(I_TEMIN) = inf(2)
+                it(I_MALZ) = inf(3)
+                it(I_KUTLE) = inf(4)
+                it(I_KNOT) = inf(5)
+            End If
+        End If
+    Else
+        it = NewItem(p, cfg, mdoc, isTb, isAsm)
+        it(I_ADET) = 0
+        Set firstC(key) = c
+    End If
+    it(I_ADET) = it(I_ADET) + 1
+    If sup Then
+        it(I_SUPN) = it(I_SUPN) + 1
+    Else
+        On Error Resume Next
+        v = -1: v = c.Visible
+        If v = swComponentHidden Then it(I_HIDN) = it(I_HIDN) + 1
+        b = False: b = c.ExcludeFromBOM
+        If b Then it(I_BOMN) = it(I_BOMN) + 1
+        On Error GoTo 0
+    End If
+    items(key) = it
+End Sub
+
+' Bilesen kaydi (adet = 1)
+Function NewItem(p As String, cfg As String, mdoc As Object, isTb As Boolean, isAsm As Boolean) As Variant
+    Dim it(I_SON) As Variant, inf As Variant
+    inf = ModelInfo(p, cfg, mdoc, isTb)
+    it(I_YOL) = p
+    it(I_KONF) = cfg
+    it(I_NO) = inf(0)
+    it(I_AD) = inf(1)
+    it(I_ADET) = 1
+    it(I_TEMIN) = inf(2)
+    it(I_MALZ) = inf(3)
+    it(I_KUTLE) = inf(4)
+    it(I_KNOT) = inf(5)
+    it(I_NOT) = ""
+    it(I_SUPN) = 0
+    it(I_HIDN) = 0
+    it(I_BOMN) = 0
+    it(I_DOSYA) = ""
+    it(I_ISASM) = isAsm
+    it(I_INER) = False
+    If isTb Then
+        it(I_TUR) = T_HIRDAVAT
+    ElseIf isAsm Then
+        If IsHazir(CStr(inf(2))) And Not HAZIR_ALIM_ICINE_GIR Then
+            ' Hazir alim montaj: tek parca sayilir
+            it(I_TUR) = T_PARCA
+            it(I_NOT) = TR("haz{i}r al{i}m montaj, i{c}ine girilmedi")
+        Else
+            it(I_TUR) = T_MONTAJ
+            it(I_INER) = True
+        End If
+    Else
+        it(I_TUR) = T_PARCA
+    End If
+    If mdoc Is Nothing And Not isTb Then it(I_NOT) = AddNote(CStr(it(I_NOT)), TR("model y{u}kl{u} de{g}il, {o}zellikler okunamad{i}"))
+    NewItem = it
+End Function
+
+' Dosya+konfigurasyon bilgisi: (0) parca no, (1) ad, (2) TeminSekli, (3) malzeme, (4) kutle, (5) kutle notu
+Function ModelInfo(p As String, cfg As String, mdoc As Object, isTb As Boolean) As Variant
+    Dim k As String, r(5) As Variant, bn As String, nm As String, no As String, act As String, m As Double
+
+    k = LCase(p) & "|" & LCase(cfg)
+    If infoCache.Exists(k) Then
+        ModelInfo = infoCache(k)
+        Exit Function
+    End If
+    bn = fso.GetBaseName(p)
+    r(0) = bn
+    r(1) = ""
+    r(2) = ""
+    r(3) = ""
+    r(4) = -1#
+    r(5) = ""
+    If isTb Then
+        r(0) = "-"
+        r(1) = Designation(p, cfg)
+    End If
+    If Not mdoc Is Nothing Then
+        If Not isTb Then
+            If PARCA_NO_OZELLIKTEN Then
+                no = ReadProp(mdoc, cfg, P_NO, "")
+                If no <> "" Then r(0) = no
+            End If
+            ' Ad bossa ya da parca numarasina esitse "adsiz"
+            nm = ReadProp(mdoc, cfg, P_AD, "")
+            If Norm(nm) = Norm(CStr(r(0))) Or Norm(nm) = Norm(bn) Then nm = ""
+            r(1) = nm
+        End If
+        r(2) = ReadProp(mdoc, cfg, P_TEMIN, "teminsekli")
+        If LCase(fso.GetExtensionName(p)) = "sldprt" Then
+            r(3) = ReadMaterial(mdoc, cfg)
+            If r(3) = "" Then r(3) = ReadProp(mdoc, cfg, "Malzeme", "")
+        End If
+        If KUTLE_HESAPLA Then
+            m = MassOf(mdoc)
+            r(4) = m
+            act = ActiveCfg(mdoc)
+            If m >= 0 And cfg <> "" And act <> "" And LCase(act) <> LCase(cfg) Then
+                r(5) = TR("k{u}tle belgenin etkin konfig{u}rasyonundan [") & act & "]"
+            End If
+        End If
+        infoCache.Add k, r
+    End If
+    ModelInfo = r
+End Function
+
+Sub AddAsm(aKey As String, it As Variant, mdoc As Object)
+    Dim a(A_SON) As Variant
+    a(A_YOL) = it(I_YOL)
+    a(A_KONF) = it(I_KONF)
+    a(A_NO) = it(I_NO)
+    a(A_AD) = it(I_AD)
+    a(A_TEMIN) = it(I_TEMIN)
+    a(A_KUTLE) = it(I_KUTLE)
+    a(A_KNOT) = it(I_KNOT)
+    a(A_NOT) = ""
+    a(A_PATLAMA) = ExplodedNames(mdoc, CStr(it(I_KONF)))
+    a(A_KLASOR) = UniqueName(folderUsed, ItemBase(it), CStr(it(I_KONF)))
+    asms.Add aKey, a
+    asmOrder.Add aKey
+End Sub
+
+' Montajin kendi patlatma gorunumleri (alt montajlarinkiler "ad/altmontaj" bicimindedir, alinmaz)
+Function ExplodedNames(mdoc As Object, cfg As String) As Variant
+    Dim v As Variant, i As Long, n As Long, r() As String
+    ExplodedNames = Empty
+    If Not PATLATMA_RESMI Then Exit Function
+    If mdoc Is Nothing Then Exit Function
+    v = Empty
+    On Error Resume Next
+    If cfg <> "" Then
+        v = mdoc.GetExplodedViewNames2(cfg)
+    Else
+        v = mdoc.GetExplodedViewNames
+    End If
+    On Error GoTo 0
+    If Not IsArray(v) Then Exit Function
+    n = -1
+    For i = LBound(v) To UBound(v)
+        If CStr(v(i)) <> "" And InStr(CStr(v(i)), "/") = 0 Then
+            n = n + 1
+            ReDim Preserve r(0 To n)
+            r(n) = CStr(v(i))
+            If Not TUM_PATLATMALAR Then Exit For
+        End If
+    Next
+    If n >= 0 Then ExplodedNames = r
+End Function
+
+' Bastirilmis mi? IsSuppressed hafif (lightweight) bilesende de True doner, bu yuzden once durum kodu
+Function IsSup(c As Object) As Boolean
+    Dim s As Long, b As Boolean
+    IsSup = False
+    On Error Resume Next
+    Err.Clear
+    s = -99
+    s = c.GetSuppression2
+    If Err.Number = 0 And s <> -99 Then
+        IsSup = (s = swComponentSuppressed)
+        Exit Function
+    End If
+    Err.Clear
+    b = False: b = c.IsSuppressed
+    IsSup = b
+End Function
+
+' Hirdavat mi: yolu Toolbox klasorlerinden birindeyse ya da belge Toolbox parcasiysa
+Function IsHardware(p As String, mdoc As Object) As Boolean
+    Dim lp As String, parts As Variant, i As Long, r As Boolean, h As String
+    lp = AsciiLow(p)
+    If tbCache.Exists(lp) Then
+        IsHardware = tbCache(lp)
+        Exit Function
+    End If
+    r = False
+    parts = Split(AsciiLow(TOOLBOX_KLASORLERI), ";")
+    For i = 0 To UBound(parts)
+        h = Trim(parts(i))
+        If h <> "" Then
+            If InStr(lp, h) > 0 Then
+                r = True
+                Exit For
+            End If
+        End If
+    Next
+    If Not r Then
+        If Not mdoc Is Nothing Then r = IsToolbox(mdoc)
+    End If
+    ' Belge yuklu degilse ve yoldan anlasilmadiysa kesin degil: onbellege alma
+    If r Or Not mdoc Is Nothing Then tbCache(lp) = r
+    IsHardware = r
+End Function
+
+Function IsToolbox(doc As Object) As Boolean
+    On Error Resume Next
+    IsToolbox = (doc.Extension.ToolboxPartType <> 0)
+End Function
+
+' Hirdavat tanimi: "DIN 912 M12 x 40 --- 40N" -> "DIN 912 M12 x 40"
+' Konfigurasyon adi standart adina benziyorsa o, degilse dosya adi kullanilir
+Function Designation(p As String, cfg As String) As String
+    Dim s As String, k As Long
+    s = fso.GetBaseName(p)
+    If cfg <> "" Then
+        If LooksStd(cfg) Then s = cfg
+    End If
+    k = InStr(s, "---")
+    If k > 1 Then s = Left(s, k - 1)
+    s = StripLenSuffix(Trim(s))
+    Do While InStr(s, "  ") > 0
+        s = Replace(s, "  ", " ")
+    Loop
+    s = Trim(s)
+    If s = "" Then s = fso.GetBaseName(p)
+    Designation = s
+End Function
+
+' Standart adi iceriyor mu (DIN 912, ISO4762 ...)
+Function LooksStd(s As String) As Boolean
+    Dim t As String, stds As Variant, i As Long
+    LooksStd = False
+    t = " " & AsciiUp(s)
+    stds = Array("DIN", "ISO", "EN", "TS", "ANSI", "ASME")
+    For i = 0 To UBound(stds)
+        If t Like "*[!A-Z]" & stds(i) & "#*" Or t Like "*[!A-Z]" & stds(i) & " #*" Then
+            LooksStd = True
+            Exit Function
+        End If
+    Next
+End Function
+
+' Sondaki Toolbox dis boyu ekini atar: "ISO 4762 M12 x 20 - 20N" -> "ISO 4762 M12 x 20"
+Function StripLenSuffix(ByVal s As String) As String
+    Dim k As Long, t As String
+    StripLenSuffix = s
+    k = InStrRev(s, " - ")
+    If k < 2 Then Exit Function
+    t = Trim(Mid(s, k + 3))
+    If Len(t) < 2 Then Exit Function
+    If Right(t, 1) <> "N" And Right(t, 1) <> "n" Then Exit Function
+    t = Left(t, Len(t) - 1)
+    If Not (t Like String(Len(t), "#")) Then Exit Function
+    StripLenSuffix = RTrim(Left(s, k - 1))
+End Function
+
+Function IsHazir(s As String) As Boolean
+    Dim n As String
+    n = Norm(s)
+    IsHazir = False
+    If n = "" Then Exit Function
+    If n = Norm(T_HAZIR) Or InStr(n, "hazir") > 0 Then IsHazir = True
+End Function
+
+' Dosya / klasor adi govdesi: hirdavat <tanim>, adli parca <No> - <Ad>, adsiz <No>
+Function ItemBase(it As Variant) As String
+    If it(I_TUR) = T_HIRDAVAT Then
+        ItemBase = CleanName(CStr(it(I_AD)))
+    ElseIf CStr(it(I_AD)) <> "" Then
+        ItemBase = CleanName(CStr(it(I_NO)) & " - " & CStr(it(I_AD)))
+    Else
+        ItemBase = CleanName(CStr(it(I_NO)))
+    End If
+End Function
+
+' Ayni adi baska bir dosya aldiysa [konfigurasyon], yine cakisirsa (2), (3) ... eklenir
+Function UniqueName(used As Object, ByVal bn As String, cfg As String) As String
+    Dim b0 As String, n As Long
+    If bn = "" Then bn = "_"
+    If used.Exists(bn) And cfg <> "" Then bn = CleanName(bn & " [" & cfg & "]")
+    b0 = bn
+    n = 1
+    Do While used.Exists(bn)
+        n = n + 1
+        bn = b0 & " (" & n & ")"
+    Loop
+    used.Add bn, True
+    UniqueName = bn
+End Function
+
+' Dosya adinda kullanilamayan karakterler alt cizgiye cevrilir
+Function CleanName(ByVal s As String) As String
+    Dim i As Long, ch As String, r As String, bad As String
+    bad = "\/:*?""<>|"
+    For i = 1 To Len(s)
+        ch = Mid(s, i, 1)
+        If AscW(ch) >= 0 And AscW(ch) < 32 Then
+            r = r & " "
+        ElseIf InStr(bad, ch) > 0 Then
+            r = r & "_"
+        Else
+            r = r & ch
+        End If
+    Next
+    Do While InStr(r, "  ") > 0
+        r = Replace(r, "  ", " ")
+    Loop
+    r = Trim(r)
+    If Len(r) > 110 Then r = Trim(Left(r, 110))
+    Do While Right(r, 1) = "." Or Right(r, 1) = " "
+        r = Left(r, Len(r) - 1)
+    Loop
+    CleanName = r
+End Function
+
+Function SortKey(it As Variant) As String
+    Dim no As String
+    If it(I_TUR) = T_HIRDAVAT Then
+        SortKey = "2|" & NatKey(CStr(it(I_AD)))
+    Else
+        no = CStr(it(I_NO))
+        If rootPrefix <> "" And LCase(Left(no, Len(rootPrefix))) = LCase(rootPrefix) Then
+            SortKey = "0|" & NatKey(no) & "|" & NatKey(CStr(it(I_KONF)))
+        Else
+            SortKey = "1|" & NatKey(no) & "|" & NatKey(CStr(it(I_KONF)))
+        End If
+    End If
+End Function
+
+' Dogal siralama anahtari: sayilar 10 haneye tamamlanir (M8 < M10)
+Function NatKey(ByVal s As String) As String
+    Dim i As Long, ch As String, num As String, r As String
+    s = LCase(s)
+    For i = 1 To Len(s)
+        ch = Mid(s, i, 1)
+        If ch >= "0" And ch <= "9" Then
+            num = num & ch
+        Else
+            If num <> "" Then
+                r = r & PadNum(num)
+                num = ""
+            End If
+            r = r & ch
+        End If
+    Next
+    If num <> "" Then r = r & PadNum(num)
+    NatKey = r
+End Function
+
+Function PadNum(num As String) As String
+    If Len(num) >= 10 Then
+        PadNum = num
+    Else
+        PadNum = String(10 - Len(num), "0") & num
+    End If
+End Function
+
+Sub ScanTick()
+    Dim r As Long
+    If pbOn Then
+        On Error Resume Next
+        pb.UpdateTitle TR("MontajFoto: taran{i}yor... ") & scanN & TR(" bile{s}en, ") & asms.Count & " montaj"
+        r = 1
+        r = pb.UpdateProgress(scanN Mod 100)
+        On Error GoTo 0
+        If r = swUpdateProgressError_UserCancel Then AskCancel
+    End If
+    DoEvents
+End Sub
+
+' ================= RESIMLER =================
+Sub RenderAll()
+    Dim i As Long, aKey As String
+    For i = 1 To asmOrder.Count
+        If cancelled Then Exit For
+        aKey = asmOrder.Item(i)
+        RenderAsm aKey, i
+    Next
+End Sub
+
+' Bir montajin klasoru: kendi resimleri + dogrudan her bileseninin resmi + liste satirlari
+Sub RenderAsm(aKey As String, ByVal sira As Long)
+    Dim a As Variant, items As Object, keys As Variant, i As Long, it As Variant
+    Dim dirP As String, k As String, ttl As String
+
+    a = asms(aKey)
+    dirP = fso.BuildPath(outRoot, CStr(a(A_KLASOR)))
+    ttl = "MontajFoto " & sira & "/" & asmOrder.Count & ": " & CStr(a(A_KLASOR))
+    PbTitle ttl
+    If Not EnsureFolder(dirP) Then
+        nErr = nErr + 1
+        LogLine "HATA klasor olusturulamadi: " & dirP
+        Exit Sub
+    End If
+
+    EnsureAsmShots aKey
+    PbStep ""
+
+    Set items = asmItems(aKey)
+    keys = asmSort(aKey)
+    If IsArray(keys) Then
+        For i = LBound(keys) To UBound(keys)
+            If cancelled Then Exit For
+            k = keys(i)
+            it = items(k)
+            EnsureItemImage it, k, fso.BuildPath(dirP, CStr(it(I_DOSYA)) & ".png")
+            items(k) = it
+            PbStep ttl
+        Next
+    End If
+    ' Satirlar montaj bittikce yazilir; yarida kesilirse eldeki veri kalir
+    WriteBlock aKey
+End Sub
+
+' Bilesenin bu klasordeki resmi: varsa atla, daha once cekildiyse kopyala, yoksa cek
+Sub EnsureItemImage(it As Variant, k As String, target As String)
+    Dim src As String, note As String
+
+    If it(I_INER) Then
+        If asms.Exists(k) Then EnsureAsmShots k
+    End If
+    If VAR_OLANI_ATLA And FileOk(target) Then
+        nSkip = nSkip + 1
+        If Not imgOf.Exists(k) Then imgOf(k) = target
+        Exit Sub
+    End If
+    If imgOf.Exists(k) Then
+        src = imgOf(k)
+        If src = "" Then
+            it(I_NOT) = AddNote(CStr(it(I_NOT)), TR("resim al{i}namad{i}"))
+        ElseIf LCase(src) = LCase(target) Then
+            ' ayni dosya
+        ElseIf CopyImg(src, target) Then
+            nCopy = nCopy + 1
+        Else
+            nErr = nErr + 1
+            it(I_NOT) = AddNote(CStr(it(I_NOT)), TR("resim kopyalanamad{i}"))
+            LogLine "HATA kopyalanamadi: " & src & " -> " & target
+        End If
+        Exit Sub
+    End If
+
+    note = ""
+    If ShootModel(CStr(it(I_YOL)), CStr(it(I_KONF)), CBool(it(I_ISASM)), target, True, "", k, note) Then
+        nRender = nRender + 1
+        imgOf(k) = target
+        If note <> "" Then LogLine "UYARI " & CStr(it(I_YOL)) & " [" & CStr(it(I_KONF)) & "]: " & note
+    Else
+        nErr = nErr + 1
+        imgOf(k) = ""
+        If note = "" Then note = TR("resim al{i}namad{i}")
+        it(I_NOT) = AddNote(CStr(it(I_NOT)), note)
+        LogLine "HATA " & CStr(it(I_YOL)) & " [" & CStr(it(I_KONF)) & "]: " & note
+    End If
+End Sub
+
+' Montajin kendi resimleri (izometrik, patlatilmis, alt montajlarinin konum resimleri). Belge bir kez acilir.
+Sub EnsureAsmShots(aKey As String)
+    Dim a As Variant, dirP As String, isoP As String, needIso As Boolean, needOther As Boolean
+    Dim names As Variant, j As Long, note As String, ok As Boolean
+
+    If shotDone.Exists(aKey) Then Exit Sub
+    shotDone.Add aKey, True
+    a = asms(aKey)
+    dirP = fso.BuildPath(outRoot, CStr(a(A_KLASOR)))
+    isoP = IsoPath(a)
+    If Not EnsureFolder(dirP) Then
+        nErr = nErr + 1
+        imgOf(aKey) = ""
+        LogLine "HATA klasor olusturulamadi: " & dirP
+        Exit Sub
+    End If
+
+    needIso = Not (VAR_OLANI_ATLA And FileOk(isoP))
+    needOther = False
+    names = a(A_PATLAMA)
+    If IsArray(names) Then
+        For j = LBound(names) To UBound(names)
+            If Not (VAR_OLANI_ATLA And FileOk(ExplodedPath(a, j))) Then needOther = True
+        Next
+    End If
+    If KONUM_RESMI And Not needOther Then needOther = KonumNeeded(aKey)
+
+    If Not needIso And Not needOther Then
+        imgOf(aKey) = isoP
+        nSkip = nSkip + 1
+        Exit Sub
+    End If
+
+    note = ""
+    ok = ShootModel(CStr(a(A_YOL)), CStr(a(A_KONF)), True, isoP, needIso, aKey, aKey, note)
+    If needIso Then
+        If ok Then
+            nRender = nRender + 1
+        Else
+            nErr = nErr + 1
+        End If
+    Else
+        nSkip = nSkip + 1
+    End If
+    If FileOk(isoP) Then
+        imgOf(aKey) = isoP
+    Else
+        imgOf(aKey) = ""
+    End If
+    If note <> "" Then
+        LogLine IIf(ok, "UYARI ", "HATA ") & CStr(a(A_YOL)) & " [" & CStr(a(A_KONF)) & "]: " & note
+        a = asms(aKey)
+        a(A_NOT) = AddNote(CStr(a(A_NOT)), note)
+        asms(aKey) = a
+    End If
+End Sub
+
+Function IsoPath(a As Variant) As String
+    Dim fn As String
+    fn = CStr(a(A_KLASOR))
+    IsoPath = fso.BuildPath(fso.BuildPath(outRoot, fn), fn & SUF_ISO & ".png")
+End Function
+
+Function ExplodedPath(a As Variant, ByVal j As Long) As String
+    Dim fn As String, suf As String
+    fn = CStr(a(A_KLASOR))
+    suf = TR(SUF_PAT)
+    If j > 0 Then suf = suf & " " & (j + 1)
+    ExplodedPath = fso.BuildPath(fso.BuildPath(outRoot, fn), fn & suf & ").png")
+End Function
+
+Function KonumPath(childKey As String) As String
+    Dim a As Variant, fn As String
+    a = asms(childKey)
+    fn = CStr(a(A_KLASOR))
+    KonumPath = fso.BuildPath(fso.BuildPath(outRoot, fn), fn & SUF_KONUM & ".png")
+End Function
+
+' Belgeyi acar (gerekirse), konfigurasyonu gosterir, gizli ogeleri gecici gosterir, resimleri ceker
+' ve her seyi eski haline dondurur. aKey doluysa montajin patlatma ve konum resimleri de alinir.
+' Donus: izometrik resim tamam mi (needIso False ise True). note: hata / uyari metni.
+Function ShootModel(p As String, cfg As String, isAsm As Boolean, isoP As String, needIso As Boolean, _
+                    aKey As String, rKey As String, note As String) As Boolean
+    Dim d As Object, opened As Boolean, oldCfg As String, errTxt As String, e2 As String
+    Dim hid As Collection, hid2 As Collection, bod As Collection
+    Dim a As Variant, names As Variant, j As Long, exP As String, ok As Boolean, b As Boolean
+    Dim hadHide As Boolean, origHide As Boolean, oldMode As Long, mv As Object, m As Double, stage As String
+    Dim expSaved As Object, vName As String, curExp As String, tmpSk As String, nL As Long, wantL As Boolean
+
+    ShootModel = False
+    note = ""
+    errTxt = ""
+    curExp = ""
+    tmpSk = ""
+    oldMode = -1
+    hadHide = False
+    names = Empty
+    Set expSaved = NewDict
+    Set hid = New Collection
+    Set hid2 = New Collection
+    Set bod = New Collection
+    On Error GoTo Fail
+
+    stage = "acma"
+    Set d = OpenModel(p, cfg, isAsm, opened, oldCfg, e2)
+    If d Is Nothing Then
+        note = e2
+        GoTo Clean
+    End If
+    If e2 <> "" Then note = e2
+
+    stage = "hazirlik"
+    ActivateDoc d
+    On Error Resume Next
+    Set mv = d.ActiveView
+    If Not opened Then oldMode = mv.DisplayMode
+    Err.Clear
+    origHide = d.GetUserPreferenceToggle(swViewDisplayHideAllTypes)
+    hadHide = (Err.Number = 0)
+    d.SetUserPreferenceToggle swViewDisplayHideAllTypes, True
+    On Error GoTo Fail
+
+    ShowHidden d, isAsm, hid, hid2, bod
+    nShown = nShown + hid.Count + hid2.Count + bod.Count
+
+    If aKey <> "" Then
+        a = asms(aKey)
+        names = a(A_PATLAMA)
+        If IsArray(names) Then
+            ' Izometrik resim toplanmis halde alinir
+            On Error Resume Next
+            d.ShowExploded2 False, CStr(names(LBound(names)))
+            On Error GoTo Fail
+        End If
+    End If
+
+    stage = "izometrik"
+    ok = True
+    If needIso Then
+        e2 = ""
+        ok = Shoot(d, isoP, GORUNUM_MODU, e2)
+        If Not ok Then note = AddNote(note, TR("izometrik resim al{i}namad{i}: ") & e2)
+    End If
+
+    If KUTLE_HESAPLA Then
+        If cfg = "" Or LCase(ActiveCfg(d)) = LCase(cfg) Then
+            m = MassOf(d)
+            If m >= 0 Then massMap(rKey) = m
+        End If
+    End If
+
+    If aKey <> "" Then
+        If IsArray(names) Then
+            For j = LBound(names) To UBound(names)
+                exP = ExplodedPath(a, j)
+                If Not (VAR_OLANI_ATLA And FileOk(exP)) Then
+                    stage = "patlatma"
+                    vName = CStr(names(j))
+                    tmpSk = ""
+                    nL = 0
+                    ' Gorunuste patlatma cizgisi yoksa gecici, sade cizgiler eklenir
+                    wantL = False
+                    If PATLATMA_CIZGISI_EKLE = 2 Then
+                        wantL = True
+                    ElseIf PATLATMA_CIZGISI_EKLE = 1 Then
+                        wantL = Not HasExplodeLines(d, vName)
+                    End If
+                    curExp = vName
+                    If wantL Then
+                        b = ExplodeWithLines(d, vName, tmpSk, nL)
+                    Else
+                        b = False
+                        On Error Resume Next
+                        b = d.ShowExploded2(True, vName)
+                        On Error GoTo Fail
+                    End If
+                    If b Then
+                        ' Patlatma cizgileri eskizdir; Hide All Types onlari da gizler
+                        If PATLATMA_CIZGILERI Or tmpSk <> "" Then ExplodeLinesOn d, expSaved
+                        e2 = ""
+                        If Shoot(d, exP, GORUNUM_MODU, e2) Then
+                            nRender = nRender + 1
+                        Else
+                            nErr = nErr + 1
+                            LogLine "HATA patlatma resmi alinamadi: " & p & " [" & vName & "]: " & e2
+                        End If
+                        ExplodeLinesOff d, expSaved
+                    Else
+                        nErr = nErr + 1
+                        LogLine "HATA patlatma gorunumu gosterilemedi: " & p & " [" & vName & "]"
+                    End If
+                    On Error Resume Next
+                    d.ShowExploded2 False, vName
+                    On Error GoTo Fail
+                    curExp = ""
+                    If wantL Then LogLine "BILGI gecici patlatma cizgisi: " & nL & " cizgi - " & p & " [" & vName & "]"
+                    If tmpSk <> "" Then
+                        RemoveTempLines d, tmpSk
+                        tmpSk = ""
+                    End If
+                End If
+            Next
+        End If
+        If KONUM_RESMI Then
+            stage = "konum"
+            KonumShots d, aKey
+        End If
+    End If
+
+    ShootModel = ok
+    GoTo Clean
+
+Fail:
+    errTxt = Err.Number & " " & Err.Description
+    Resume Clean
+Clean:
+    On Error Resume Next
+    If errTxt <> "" Then note = AddNote(note, "hata (" & stage & "): " & errTxt)
+    RestoreHidden hid, hid2, bod
+    If Not d Is Nothing Then
+        If expSaved.Count > 0 Then ExplodeLinesOff d, expSaved
+        If curExp <> "" Then d.ShowExploded2 False, curExp
+        If tmpSk <> "" Then RemoveTempLines d, tmpSk
+        If hadHide And Not origHide Then d.SetUserPreferenceToggle swViewDisplayHideAllTypes, False
+        If oldMode > 0 Then d.ActiveView.DisplayMode = oldMode
+        If oldCfg <> "" Then d.ShowConfiguration2 oldCfg
+        If opened Then swApp.CloseDoc d.GetTitle
+    End If
+End Function
+
+' Belgeyi kendi penceresinde acar. Zaten gorunur pencerede aciksa (kullanicinin belgesi) onu kullanir.
+' opened: pencereyi makro acti (is bitince kapatilacak). oldCfg: geri donulecek konfigurasyon.
+Function OpenModel(p As String, cfg As String, isAsm As Boolean, opened As Boolean, oldCfg As String, errTxt As String) As Object
+    Dim already As Object, wasVis As Boolean, d As Object, errs As Long, warns As Long
+    Dim typ As Long, act As String, b As Boolean
+
+    Set OpenModel = Nothing
+    opened = False
+    oldCfg = ""
+    errTxt = ""
+
+    Set already = Nothing
+    wasVis = False
+    On Error Resume Next
+    Set already = swApp.GetOpenDocumentByName(p)
+    If Not already Is Nothing Then wasVis = already.Visible
+    On Error GoTo 0
+
+    If wasVis Then
+        Set d = already
+    Else
+        If already Is Nothing Then
+            If Not fso.FileExists(p) Then
+                errTxt = TR("dosya bulunamad{i}")
+                Exit Function
+            End If
+        End If
+        If isAsm Then typ = swDocASSEMBLY Else typ = swDocPART
+        Set d = Nothing
+        On Error Resume Next
+        Set d = swApp.OpenDoc6(p, typ, swOpenDocOptions_Silent Or swOpenDocOptions_ReadOnly, cfg, errs, warns)
+        On Error GoTo 0
+        If d Is Nothing Then
+            errTxt = TR("a{c}{i}lamad{i} (hata kodu ") & errs & ")"
+            Exit Function
+        End If
+        opened = True
+    End If
+
+    act = ActiveCfg(d)
+    If cfg <> "" And act <> "" And LCase(act) <> LCase(cfg) Then
+        b = False
+        On Error Resume Next
+        b = d.ShowConfiguration2(cfg)
+        On Error GoTo 0
+        If b Then
+            ' Belge zaten bellekteyse cekimden sonra eski konfigurasyona donulur
+            If Not already Is Nothing Then oldCfg = act
+        Else
+            errTxt = TR("konfig{u}rasyon g{o}sterilemedi [") & cfg & TR("], etkin olan {c}ekildi [") & act & "]"
+        End If
+    End If
+    Set OpenModel = d
+End Function
+
+' Patlatma resmi icin: Hide All Types kapatilir, eskizler (patlatma cizgileri) gorunur kalir,
+' duzlem, eksen, orijin, nokta, egri, not gibi diger ogeler tek tek gizlenir.
+' saved: ayar numarasi -> eski deger (ExplodeLinesOff geri yukler)
+Sub ExplodeLinesOn(d As Object, saved As Object)
+    Dim ids As Variant, i As Long, v As Boolean, id As Long
+    ' eksen, duzlem, orijin, gecici eksen, koordinat sistemi, nokta, egri, tum notlar, nokta (2),
+    ' eskiz iliskileri, isik, kamera, canli kesit, kutle merkezi, referans koord., ayirma cizgisi,
+    ' eskiz duzlemi, sinir kutusu
+    ids = Array(4, 5, 6, 7, 13, 19, 195, 197, 219, 229, 313, 314, 374, 529, 618, 663, 664, 684)
+    On Error Resume Next
+    For i = 0 To UBound(ids)
+        id = ids(i)
+        Err.Clear
+        v = False
+        v = d.GetUserPreferenceToggle(id)
+        If Err.Number = 0 Then
+            If v Then
+                If Not saved.Exists(CStr(id)) Then saved.Add CStr(id), True
+                d.SetUserPreferenceToggle id, False
+            End If
+        End If
+    Next
+    Err.Clear
+    v = True
+    v = d.GetUserPreferenceToggle(swDisplaySketches)
+    If Err.Number = 0 Then
+        If Not v Then
+            If Not saved.Exists(CStr(swDisplaySketches)) Then saved.Add CStr(swDisplaySketches), False
+            d.SetUserPreferenceToggle swDisplaySketches, True
+        End If
+    End If
+    d.SetUserPreferenceToggle swViewDisplayHideAllTypes, False
+End Sub
+
+Sub ExplodeLinesOff(d As Object, saved As Object)
+    Dim k As Variant
+    On Error Resume Next
+    For Each k In saved.Keys
+        d.SetUserPreferenceToggle CLng(k), CBool(saved(k))
+    Next
+    saved.RemoveAll
+    d.SetUserPreferenceToggle swViewDisplayHideAllTypes, True
+End Sub
+
+' ================= GECICI PATLATMA CIZGILERI =================
+' Belgede bu patlatma gorunusune ait patlatma cizgisi eskizi var mi?
+' Gorunusun alt ogesi olarak bulunursa kesin; hicbir gorunuse baglanamayan bir cizgi eskizi varsa da "var" sayilir.
+Function HasExplodeLines(d As Object, vName As String) As Boolean
+    Dim f As Object, nx As Object, t As String, nm As String
+    Dim topLine As Boolean, viewHas As Boolean, guard As Long
+
+    HasExplodeLines = False
+    topLine = False
+    viewHas = False
+    guard = 0
+    On Error Resume Next
+    Set f = d.FirstFeature
+    Do While Not f Is Nothing
+        guard = guard + 1
+        If guard > 200000 Then Exit Do
+        t = ""
+        nm = ""
+        t = f.GetTypeName2
+        nm = f.Name
+        If IsLineFeat(t, nm) Then
+            topLine = True
+        ElseIf t <> "Reference" And t <> "ReferencePattern" Then
+            If SubHasLines(f, 0) Then
+                If StrComp(nm, vName, vbTextCompare) = 0 Then viewHas = True
+            End If
+        End If
+        Set nx = Nothing
+        Set nx = f.GetNextFeature
+        Set f = nx
+    Loop
+    HasExplodeLines = (viewHas Or topLine)
+    LogLine "BILGI patlatma cizgisi [" & vName & "]: " & IIf(HasExplodeLines, "var", "yok") & _
+            " (gorunuste=" & IIf(viewHas, "evet", "hayir") & ", agacta=" & IIf(topLine, "evet", "hayir") & ") - " & d.GetPathName
+End Function
+
+Function IsLineFeat(t As String, nm As String) As Boolean
+    IsLineFeat = False
+    If t = "ExplodeLineProfileFeature" Then IsLineFeat = True
+    If AsciiLow(Left(nm, 9)) = "3dexplode" Then IsLineFeat = True
+End Function
+
+Function SubHasLines(f As Object, ByVal depth As Long) As Boolean
+    Dim s As Object, nx As Object, t As String, nm As String, guard As Long
+    SubHasLines = False
+    If depth > 3 Then Exit Function
+    On Error Resume Next
+    Set s = Nothing
+    Set s = f.GetFirstSubFeature
+    Do While Not s Is Nothing
+        guard = guard + 1
+        If guard > 5000 Then Exit Do
+        t = ""
+        nm = ""
+        t = s.GetTypeName2
+        nm = s.Name
+        If IsLineFeat(t, nm) Then
+            SubHasLines = True
+            Exit Function
+        End If
+        If SubHasLines(s, depth + 1) Then
+            SubHasLines = True
+            Exit Function
+        End If
+        Set nx = Nothing
+        Set nx = s.GetNextSubFeature
+        Set s = nx
+    Loop
+End Function
+
+' Bilesenin montaj icindeki konumu (ArrayData: 0-8 donme, 9-11 oteleme); alinamazsa Empty
+Function CompXf(c As Object) As Variant
+    Dim xf As Object, a As Variant
+    CompXf = Empty
+    a = Empty
+    Set xf = Nothing
+    On Error Resume Next
+    Set xf = c.Transform2
+    If xf Is Nothing Then Exit Function
+    a = xf.ArrayData
+    If IsArray(a) Then
+        If UBound(a) >= 11 Then CompXf = a
+    End If
+End Function
+
+' (x, y, z) noktasini bilesenin eski konumundan (m dizisinde off'tan baslayan 12 sayi) yeni konumuna (a1) tasir
+Sub MovePoint(m() As Double, ByVal off As Long, a1 As Variant, ByVal x As Double, ByVal y As Double, ByVal z As Double, r() As Double)
+    Dim dx As Double, dy As Double, dz As Double, lx As Double, ly As Double, lz As Double
+    dx = x - m(off + 9)
+    dy = y - m(off + 10)
+    dz = z - m(off + 11)
+    lx = m(off) * dx + m(off + 1) * dy + m(off + 2) * dz
+    ly = m(off + 3) * dx + m(off + 4) * dy + m(off + 5) * dz
+    lz = m(off + 6) * dx + m(off + 7) * dy + m(off + 8) * dz
+    r(0) = a1(0) * lx + a1(3) * ly + a1(6) * lz + a1(9)
+    r(1) = a1(1) * lx + a1(4) * ly + a1(7) * lz + a1(10)
+    r(2) = a1(2) * lx + a1(5) * ly + a1(8) * lz + a1(11)
+End Sub
+
+' Montaji patlatir ve sade patlatma cizgileri ekler (gecici 3B eskiz).
+' Her tasinan bilesenin kutu merkezinden, toplanmis haldeki yerine duz bir cizgi cizilir.
+' Sadelik: ust bileseniyle birlikte tasinan parcaya ayri cizgi konmaz; ayni dosya + konfigurasyondan
+' ayni yone ayni kadar cekilmis birden fazla bilesen varsa (orn. 4 civata) yalnizca ilkine cizgi konur.
+' Giris: montaj TOPLANMIS olmali. Donus: montaj patlatildi mi.
+' tmpName: olusturulan gecici eskizin adi ("" = eskiz yok), nLines: cizgi sayisi
+Function ExplodeWithLines(d As Object, vName As String, tmpName As String, nLines As Long) As Boolean
+    Dim comps As Variant, n As Long, i As Long, j As Long, k As Long, c As Object, b As Boolean, sz As Long
+    Dim cs() As Object, nm() As String, pn() As String, gk() As String
+    Dim p0() As Double, m0() As Double, dl() As Double, mvd() As Boolean, ln() As Double
+    Dim a As Variant, bx As Variant, idx As Object, seen As Object, par As Object
+    Dim p1(2) As Double, dist As Double, key As String, pth As String, cfg As String, env As Boolean
+    Dim isExp As Boolean, nLn As Long, errTxt As String
+
+    ExplodeWithLines = False
+    tmpName = ""
+    nLines = 0
+    isExp = False
+    n = 0
+    errTxt = ""
+    On Error GoTo Fail
+
+    ' 1. Toplanmis haldeki konumlar
+    comps = Empty
+    On Error Resume Next
+    comps = d.GetComponents(False)
+    On Error GoTo Fail
+    If IsArray(comps) Then
+        sz = UBound(comps) - LBound(comps) + 1
+        If sz > 0 Then
+            ReDim cs(0 To sz - 1)
+            ReDim nm(0 To sz - 1)
+            ReDim pn(0 To sz - 1)
+            ReDim gk(0 To sz - 1)
+            ReDim mvd(0 To sz - 1)
+            ReDim p0(0 To 3 * sz - 1)
+            ReDim dl(0 To 3 * sz - 1)
+            ReDim m0(0 To 12 * sz - 1)
+            Set idx = NewDict
+            For i = LBound(comps) To UBound(comps)
+                Set c = Nothing
+                On Error Resume Next
+                Set c = comps(i)
+                On Error GoTo Fail
+                If Not c Is Nothing Then
+                    pth = ""
+                    cfg = ""
+                    env = False
+                    On Error Resume Next
+                    pth = c.GetPathName
+                    cfg = c.ReferencedConfiguration
+                    env = c.IsEnvelope
+                    On Error GoTo Fail
+                    If pth <> "" And Not env Then
+                        If Not IsSup(c) Then
+                            a = CompXf(c)
+                            If IsArray(a) Then
+                                Set cs(n) = c
+                                nm(n) = ""
+                                pn(n) = ""
+                                bx = Empty
+                                Set par = Nothing
+                                On Error Resume Next
+                                nm(n) = c.Name2
+                                Set par = c.GetParent
+                                If Not par Is Nothing Then pn(n) = par.Name2
+                                bx = c.GetBox(False, False)
+                                On Error GoTo Fail
+                                gk(n) = LCase(pth) & "|" & LCase(cfg)
+                                For k = 0 To 11
+                                    m0(12 * n + k) = a(k)
+                                Next
+                                ' Referans nokta: kutu merkezi; alinamazsa bilesenin orijini
+                                p0(3 * n) = a(9)
+                                p0(3 * n + 1) = a(10)
+                                p0(3 * n + 2) = a(11)
+                                If IsArray(bx) Then
+                                    If UBound(bx) >= 5 Then
+                                        p0(3 * n) = (bx(0) + bx(3)) / 2
+                                        p0(3 * n + 1) = (bx(1) + bx(4)) / 2
+                                        p0(3 * n + 2) = (bx(2) + bx(5)) / 2
+                                    End If
+                                End If
+                                If nm(n) <> "" Then
+                                    If Not idx.Exists(nm(n)) Then idx.Add nm(n), n
+                                End If
+                                n = n + 1
+                            End If
+                        End If
+                    End If
+                End If
+            Next
+        End If
+    End If
+
+    ' 2. Patlat
+    b = False
+    On Error Resume Next
+    b = d.ShowExploded2(True, vName)
+    On Error GoTo Fail
+    If Not b Then Exit Function
+    isExp = True
+    ExplodeWithLines = True
+    If n = 0 Then Exit Function
+
+    ' 3. Patlatilmis haldeki konumlar -> yer degistirme
+    For i = 0 To n - 1
+        mvd(i) = False
+        a = CompXf(cs(i))
+        If IsArray(a) Then
+            MovePoint m0, 12 * i, a, p0(3 * i), p0(3 * i + 1), p0(3 * i + 2), p1
+            dl(3 * i) = p1(0) - p0(3 * i)
+            dl(3 * i + 1) = p1(1) - p0(3 * i + 1)
+            dl(3 * i + 2) = p1(2) - p0(3 * i + 2)
+            dist = Sqr(dl(3 * i) ^ 2 + dl(3 * i + 1) ^ 2 + dl(3 * i + 2) ^ 2)
+            If dist <= CIZGI_ESIK Then
+                ' Konum matrisi degismediyse kutu merkezine bak
+                bx = Empty
+                On Error Resume Next
+                bx = cs(i).GetBox(False, False)
+                On Error GoTo Fail
+                If IsArray(bx) Then
+                    If UBound(bx) >= 5 Then
+                        dl(3 * i) = (bx(0) + bx(3)) / 2 - p0(3 * i)
+                        dl(3 * i + 1) = (bx(1) + bx(4)) / 2 - p0(3 * i + 1)
+                        dl(3 * i + 2) = (bx(2) + bx(5)) / 2 - p0(3 * i + 2)
+                        dist = Sqr(dl(3 * i) ^ 2 + dl(3 * i + 1) ^ 2 + dl(3 * i + 2) ^ 2)
+                    End If
+                End If
+            End If
+            mvd(i) = (dist > CIZGI_ESIK)
+        End If
+    Next
+
+    ' 4. Cizgi alacak bilesenler
+    Set seen = NewDict
+    nLn = 0
+    ReDim ln(0 To 6 * n - 1)
+    For i = 0 To n - 1
+        If mvd(i) Then
+            b = True
+            If pn(i) <> "" Then
+                If idx.Exists(pn(i)) Then
+                    j = idx(pn(i))
+                    If mvd(j) Then
+                        ' Ust bileseniyle birlikte tasinmis: cizgi ust bilesene aittir
+                        If Abs(dl(3 * i) - dl(3 * j)) < CIZGI_ESIK Then
+                            If Abs(dl(3 * i + 1) - dl(3 * j + 1)) < CIZGI_ESIK Then
+                                If Abs(dl(3 * i + 2) - dl(3 * j + 2)) < CIZGI_ESIK Then b = False
+                            End If
+                        End If
+                    End If
+                End If
+            End If
+            If b Then
+                ' Ayni parca, ayni yer degistirme (0,1 mm) -> tek cizgi
+                key = gk(i) & "|" & CLng(dl(3 * i) * 10000) & "," & CLng(dl(3 * i + 1) * 10000) & "," & CLng(dl(3 * i + 2) * 10000)
+                If Not seen.Exists(key) Then
+                    seen.Add key, True
+                    ln(6 * nLn) = p0(3 * i)
+                    ln(6 * nLn + 1) = p0(3 * i + 1)
+                    ln(6 * nLn + 2) = p0(3 * i + 2)
+                    ln(6 * nLn + 3) = p0(3 * i) + dl(3 * i)
+                    ln(6 * nLn + 4) = p0(3 * i + 1) + dl(3 * i + 1)
+                    ln(6 * nLn + 5) = p0(3 * i + 2) + dl(3 * i + 2)
+                    nLn = nLn + 1
+                End If
+            End If
+        End If
+    Next
+    If nLn = 0 Then Exit Function
+
+    ' 5. Topla, cizgileri ciz, yeniden patlat (eskiz toplanmis halde olusturulur)
+    On Error Resume Next
+    d.ShowExploded2 False, vName
+    On Error GoTo Fail
+    isExp = False
+    tmpName = DrawTempLines(d, ln, nLn)
+    If tmpName <> "" Then nLines = nLn
+    b = False
+    On Error Resume Next
+    b = d.ShowExploded2(True, vName)
+    On Error GoTo Fail
+    isExp = b
+    ExplodeWithLines = b
+    Exit Function
+
+Fail:
+    errTxt = Err.Number & " " & Err.Description
+    Resume FailEnd
+FailEnd:
+    On Error Resume Next
+    LogLine "UYARI patlatma cizgisi eklenemedi [" & vName & "]: " & errTxt
+    If Not isExp Then
+        b = False
+        b = d.ShowExploded2(True, vName)
+        ExplodeWithLines = b
+    End If
+End Function
+
+' Cizgileri (her biri 6 sayi: x0 y0 z0 x1 y1 z1, metre) gecici bir 3B eskize cizer. Donus: eskizin adi ya da ""
+Function DrawTempLines(d As Object, ln() As Double, ByVal nLn As Long) As String
+    Dim sm As Object, seg As Object, f As Object, i As Long, before As Object
+    Dim t As String, nm As String, inSk As Boolean, errTxt As String
+
+    DrawTempLines = ""
+    inSk = False
+    errTxt = ""
+    Set sm = Nothing
+    On Error GoTo Fail
+
+    ' Onceki son ogeler (yeni eskizi ayirt etmek icin)
+    Set before = NewDict
+    On Error Resume Next
+    For i = 0 To 7
+        Set f = Nothing
+        Set f = d.FeatureByPositionReverse(i)
+        If Not f Is Nothing Then
+            nm = ""
+            nm = f.Name
+            If nm <> "" Then
+                If Not before.Exists(nm) Then before.Add nm, True
+            End If
+        End If
+    Next
+    On Error GoTo Fail
+
+    d.ClearSelection2 True
+    Set sm = d.SketchManager
+    sm.Insert3DSketch True
+    inSk = True
+    On Error Resume Next
+    sm.AddToDB = True
+    For i = 0 To nLn - 1
+        Set seg = Nothing
+        Set seg = sm.CreateLine(ln(6 * i), ln(6 * i + 1), ln(6 * i + 2), ln(6 * i + 3), ln(6 * i + 4), ln(6 * i + 5))
+        If Not seg Is Nothing Then seg.ConstructionGeometry = True
+    Next
+    sm.AddToDB = False
+    On Error GoTo Fail
+    d.ClearSelection2 True
+    sm.Insert3DSketch True
+    inSk = False
+    d.ClearSelection2 True
+
+    ' Yeni eskizi bul ve adlandir
+    On Error Resume Next
+    For i = 0 To 8
+        Set f = Nothing
+        Set f = d.FeatureByPositionReverse(i)
+        If Not f Is Nothing Then
+            t = ""
+            nm = ""
+            t = f.GetTypeName2
+            nm = f.Name
+            If t = "3DProfileFeature" And nm <> "" Then
+                If Not before.Exists(nm) Then
+                    f.Name = GECICI_ESKIZ
+                    DrawTempLines = f.Name
+                    Exit For
+                End If
+            End If
+        End If
+    Next
+    If DrawTempLines = "" Then LogLine "UYARI gecici cizgi eskizi agacta bulunamadi (silinemeyebilir): " & d.GetPathName
+    Exit Function
+
+Fail:
+    errTxt = Err.Number & " " & Err.Description
+    Resume FailEnd
+FailEnd:
+    On Error Resume Next
+    If inSk Then
+        sm.AddToDB = False
+        sm.Insert3DSketch True
+    End If
+    d.ClearSelection2 True
+    LogLine "UYARI gecici cizgi eskizi cizilemedi: " & errTxt & " - " & d.GetPathName
+End Function
+
+' Gecici cizgi eskizini siler (montaj toplanmis olmali)
+Sub RemoveTempLines(d As Object, nm As String)
+    Dim b As Boolean, f As Object
+    If nm = "" Then Exit Sub
+    b = False
+    Set f = Nothing
+    On Error Resume Next
+    d.ClearSelection2 True
+    Set f = d.FeatureByName(nm)
+    If Not f Is Nothing Then
+        b = f.Select2(False, 0)
+        If b Then b = d.Extension.DeleteSelection2(0)
+    End If
+    If Not b Then
+        d.ClearSelection2 True
+        b = d.Extension.SelectByID2(nm, "SKETCH", 0, 0, 0, False, 0, Nothing, 0)
+        If b Then b = d.Extension.DeleteSelection2(0)
+    End If
+    d.ClearSelection2 True
+    If Not b Then
+        nErr = nErr + 1
+        LogLine "HATA gecici cizgi eskizi silinemedi (" & nm & "), belgeyi KAYDETMEDEN kapat: " & d.GetPathName
+    End If
+End Sub
+
+Sub ActivateDoc(d As Object)
+    Dim errs As Long
+    On Error Resume Next
+    swApp.ActivateDoc3 d.GetTitle, False, swDontRebuildActiveDoc, errs
+End Sub
+
+' Izometrik + sigdir + SaveBMP, sonra PNG. Kanitlanmis sira.
+Function Shoot(d As Object, png As String, ByVal mode As Long, errTxt As String) As Boolean
+    Dim mv As Object, box As Variant, vw As Double, vh As Double, w As Long, h As Long
+    Dim ok As Boolean, fs As Long, errs As Long, warns As Long, e2 As String
+
+    Shoot = False
+    errTxt = ""
+    On Error GoTo Fail
+    ActivateDoc d
+    Set mv = d.ActiveView
+    If mv Is Nothing Then
+        errTxt = TR("g{o}r{u}n{u}m penceresi yok")
+        Exit Function
+    End If
+
+    On Error Resume Next
+    fs = -1: fs = mv.FrameState
+    If fs <> swWindowMaximized Then mv.FrameState = swWindowMaximized
+    d.ClearSelection2 True
+    d.ShowNamedView2 "*Isometric", swIsometricView
+    mv.DisplayMode = mode
+    d.ViewZoomtofit2
+    d.GraphicsRedraw2
+    DoEvents
+    ' Resmin en/boy orani gorunumun oranina esit olmali
+    vw = 0: vh = 0
+    box = Empty
+    box = mv.GetVisibleBox
+    If IsArray(box) Then
+        vw = box(2) - box(0)
+        vh = box(3) - box(1)
+    End If
+    If vw < 100 Or vh < 100 Then
+        vw = mv.FrameWidth
+        vh = mv.FrameHeight
+    End If
+    On Error GoTo Fail
+    If vw < 100 Or vh < 100 Then
+        vw = 16
+        vh = 9
+    End If
+    h = RESIM_YUKSEKLIK
+    If h < 200 Then h = 200
+    w = CLng(h * vw / vh)
+
+    DelFile bmpTmp
+    ok = False
+    On Error Resume Next
+    ok = d.SaveBMP(bmpTmp, w, h)
+    On Error GoTo Fail
+    e2 = ""
+    If ok And fso.FileExists(bmpTmp) Then
+        If BmpToPng(bmpTmp, png, e2) Then Shoot = True
+    Else
+        e2 = TR("SaveBMP ba{s}ar{i}s{i}z")
+    End If
+    DelFile bmpTmp
+
+    If Not Shoot Then
+        ' Yedek: ekran cozunurlugunde PNG (kirpilmaz)
+        DelFile png
+        ok = False
+        On Error Resume Next
+        ok = d.Extension.SaveAs(png, 0, 1, Nothing, errs, warns)
+        On Error GoTo Fail
+        If ok And FileOk(png) Then
+            Shoot = True
+            LogLine "UYARI yedek yontemle (ekran cozunurlugu) kaydedildi: " & png & " (" & e2 & ")"
+        Else
+            errTxt = e2
+        End If
+    End If
+    Exit Function
+Fail:
+    errTxt = Err.Number & " " & Err.Description
+End Function
+
+' ================= GIZLI OGELER =================
+' Montajda gizli bilesenleri, parcada gizli govdeleri gosterir; gosterdiklerini listelere yazar
+Sub ShowHidden(d As Object, isAsm As Boolean, hid As Collection, hid2 As Collection, bod As Collection)
+    Dim comps As Variant, i As Long, c As Object, md As Object, seen As Object
+    Dim p As String, b As Boolean, wantB As Boolean, asmList As Collection
+
+    If Not isAsm Then
+        If GIZLI_GOVDELERI_GOSTER Then ShowBodies d, bod
+        Exit Sub
+    End If
+    wantB = (GIZLI_GOVDELERI_GOSTER And MONTAJDA_GIZLI_GOVDELER)
+    If Not GIZLI_BILESENLERI_GOSTER And Not wantB Then Exit Sub
+
+    comps = Empty
+    On Error Resume Next
+    comps = d.GetComponents(False)
+    On Error GoTo 0
+    If Not IsArray(comps) Then Exit Sub
+    Set seen = NewDict
+    Set asmList = New Collection
+    For i = LBound(comps) To UBound(comps)
+        Set c = Nothing
+        On Error Resume Next
+        Set c = comps(i)
+        On Error GoTo 0
+        If Not c Is Nothing Then
+            p = ""
+            b = False
+            On Error Resume Next
+            p = c.GetPathName
+            b = c.IsEnvelope
+            On Error GoTo 0
+            If p <> "" And Not b Then
+                If Not IsSup(c) Then
+                    If LCase(Right(p, 7)) = ".sldprt" Then
+                        ' 1. gecis: parcalar
+                        If GIZLI_BILESENLERI_GOSTER Then TryShow c, hid
+                        If wantB Then
+                            If Not seen.Exists(p) Then
+                                seen.Add p, True
+                                Set md = Nothing
+                                On Error Resume Next
+                                Set md = c.GetModelDoc2
+                                On Error GoTo 0
+                                If Not md Is Nothing Then ShowBodies md, bod
+                            End If
+                        End If
+                    Else
+                        asmList.Add c
+                    End If
+                End If
+            End If
+        End If
+    Next
+    ' 2. gecis: parcalari gosterildikten sonra hala gizli gorunen alt montajlar
+    If GIZLI_BILESENLERI_GOSTER Then
+        For i = 1 To asmList.Count
+            TryShow asmList.Item(i), hid2
+        Next
+    End If
+End Sub
+
+Sub TryShow(c As Object, lst As Collection)
+    Dim v As Long
+    On Error Resume Next
+    v = -1
+    v = c.Visible
+    If v = swComponentHidden Then
+        Err.Clear
+        c.Visible = swComponentVisible
+        If Err.Number = 0 Then lst.Add c
+    End If
+End Sub
+
+Sub ShowBodies(md As Object, bod As Collection)
+    Dim bs As Variant, i As Long, b As Object, vis As Boolean, t As Long
+    For t = swSolidBody To swSheetBody
+        If t = swSheetBody And Not GIZLI_YUZEY_GOVDELERI Then Exit For
+        bs = Empty
+        On Error Resume Next
+        bs = md.GetBodies2(t, False)
+        On Error GoTo 0
+        If IsArray(bs) Then
+            For i = LBound(bs) To UBound(bs)
+                Set b = Nothing
+                On Error Resume Next
+                Set b = bs(i)
+                On Error GoTo 0
+                If Not b Is Nothing Then
+                    On Error Resume Next
+                    Err.Clear
+                    vis = True
+                    vis = b.Visible
+                    If Err.Number = 0 And Not vis Then
+                        b.HideBody False
+                        If Err.Number = 0 Then bod.Add b
+                    End If
+                    On Error GoTo 0
+                End If
+            Next
+        End If
+    Next
+End Sub
+
+' Gosterilenleri ters sirayla yeniden gizler
+Sub RestoreHidden(hid As Collection, hid2 As Collection, bod As Collection)
+    Dim i As Long
+    On Error Resume Next
+    For i = bod.Count To 1 Step -1
+        bod.Item(i).HideBody True
+    Next
+    For i = hid2.Count To 1 Step -1
+        hid2.Item(i).Visible = swComponentHidden
+    Next
+    For i = hid.Count To 1 Step -1
+        hid.Item(i).Visible = swComponentHidden
+    Next
+End Sub
+
+' ================= KONUM RESMI (istege bagli) =================
+Function KonumNeeded(aKey As String) As Boolean
+    Dim items As Object, keys As Variant, i As Long, it As Variant, k As String
+    KonumNeeded = False
+    Set items = asmItems(aKey)
+    keys = asmSort(aKey)
+    If Not IsArray(keys) Then Exit Function
+    For i = LBound(keys) To UBound(keys)
+        k = keys(i)
+        it = items(k)
+        If it(I_INER) Then
+            If asms.Exists(k) Then
+                If Not (VAR_OLANI_ATLA And FileOk(KonumPath(k))) Then
+                    KonumNeeded = True
+                    Exit Function
+                End If
+            End If
+        End If
+    Next
+End Function
+
+' Ust montajda her alt montajin yeri: o birim guclu kirmizi, gerisi soluk / saydam.
+' Bilesen rengi BELLEKTE degisir; eski degerler saklanir ve geri yuklenir. Belge kaydedilmez.
+Sub KonumShots(d As Object, aKey As String)
+    Dim items As Object, keys As Variant, comps As Variant, i As Long, j As Long, n As Long
+    Dim cs() As Object, ck() As String, old() As Variant, c As Object, p As String, cfg As String
+    Dim pale(8) As Double, hi(8) As Double, vp As Variant, vh As Variant, it As Variant, kp As String
+    Dim cnt As Long, e2 As String, k As String, v As Variant, mv As Object, painted As Boolean, errTxt As String
+
+    painted = False
+    n = 0
+    errTxt = ""
+    On Error GoTo Fail
+    Set items = asmItems(aKey)
+    keys = asmSort(aKey)
+    If Not IsArray(keys) Then Exit Sub
+    If Not KonumNeeded(aKey) Then Exit Sub
+    comps = Empty
+    On Error Resume Next
+    comps = d.GetComponents(True)
+    On Error GoTo Fail
+    If Not IsArray(comps) Then Exit Sub
+
+    ReDim cs(0 To UBound(comps))
+    ReDim ck(0 To UBound(comps))
+    ReDim old(0 To UBound(comps))
+    For i = LBound(comps) To UBound(comps)
+        Set c = Nothing
+        On Error Resume Next
+        Set c = comps(i)
+        On Error GoTo Fail
+        If Not c Is Nothing Then
+            If Not IsSup(c) Then
+                p = "": cfg = ""
+                v = Empty
+                On Error Resume Next
+                p = c.GetPathName
+                cfg = c.ReferencedConfiguration
+                v = c.GetMaterialPropertyValues2(swThisConfiguration, Empty)
+                On Error GoTo Fail
+                Set cs(n) = c
+                ck(n) = LCase(p) & "|" & LCase(cfg)
+                old(n) = v
+                n = n + 1
+            End If
+        End If
+    Next
+    If n = 0 Then Exit Sub
+
+    ' R, G, B, ambient, diffuse, specular, shininess, transparency, emission
+    pale(0) = 0.86: pale(1) = 0.86: pale(2) = 0.86: pale(3) = 1: pale(4) = 1
+    pale(5) = 0.1: pale(6) = 0.1: pale(7) = 0.72: pale(8) = 0
+    hi(0) = 0.9: hi(1) = 0.07: hi(2) = 0.07: hi(3) = 1: hi(4) = 1
+    hi(5) = 0.3: hi(6) = 0.3: hi(7) = 0: hi(8) = 0
+    vp = pale
+    vh = hi
+
+    Set mv = Nothing
+    painted = True
+    On Error Resume Next
+    Set mv = d.ActiveView
+    mv.EnableGraphicsUpdate = False
+    For i = 0 To n - 1
+        cs(i).SetMaterialPropertyValues2 vp, swThisConfiguration, Empty
+    Next
+    mv.EnableGraphicsUpdate = True
+    On Error GoTo Fail
+
+    For j = LBound(keys) To UBound(keys)
+        If cancelled Then Exit For
+        k = keys(j)
+        it = items(k)
+        If it(I_INER) Then
+            If asms.Exists(k) Then
+                kp = KonumPath(k)
+                If Not (VAR_OLANI_ATLA And FileOk(kp)) Then
+                    cnt = 0
+                    On Error Resume Next
+                    For i = 0 To n - 1
+                        If ck(i) = k Then
+                            cs(i).SetMaterialPropertyValues2 vh, swThisConfiguration, Empty
+                            cnt = cnt + 1
+                        End If
+                    Next
+                    On Error GoTo Fail
+                    If cnt > 0 Then
+                        If EnsureFolder(fso.GetParentFolderName(kp)) Then
+                            e2 = ""
+                            If Shoot(d, kp, swViewDisplayMode_Shaded, e2) Then
+                                nRender = nRender + 1
+                            Else
+                                nErr = nErr + 1
+                                LogLine "HATA konum resmi alinamadi: " & kp & ": " & e2
+                            End If
+                        End If
+                        On Error Resume Next
+                        For i = 0 To n - 1
+                            If ck(i) = k Then cs(i).SetMaterialPropertyValues2 vp, swThisConfiguration, Empty
+                        Next
+                        On Error GoTo Fail
+                    End If
+                End If
+            End If
+        End If
+    Next
+    GoTo Clean
+
+Fail:
+    errTxt = Err.Number & " " & Err.Description
+    Resume Clean
+Clean:
+    On Error Resume Next
+    If errTxt <> "" Then
+        nErr = nErr + 1
+        LogLine "HATA konum resimleri: " & errTxt
+    End If
+    If painted Then
+        ' Eski gorunumleri geri yukle
+        mv.EnableGraphicsUpdate = False
+        For i = 0 To n - 1
+            If HasAppearance(old(i)) Then
+                cs(i).SetMaterialPropertyValues2 old(i), swThisConfiguration, Empty
+            Else
+                cs(i).RemoveMaterialProperty2 swThisConfiguration, Empty
+            End If
+        Next
+        mv.EnableGraphicsUpdate = True
+        d.GraphicsRedraw2
+    End If
+End Sub
+
+Function HasAppearance(v As Variant) As Boolean
+    HasAppearance = False
+    On Error Resume Next
+    If Not IsArray(v) Then Exit Function
+    If UBound(v) < 8 Then Exit Function
+    HasAppearance = (v(0) >= 0)
+End Function
+
+' ================= BMP -> PNG =================
+' WIA ile: (istege bagli) beyaz kenari kirp, (istege bagli) kucult, PNG'ye cevir
+Function BmpToPng(bmp As String, png As String, errTxt As String) As Boolean
+    Dim img As Object, ip As Object, res As Object, n As Long, st As Long
+    Dim cl As Long, ct As Long, cr As Long, cb As Long, w As Long, h As Long, nw As Long, nh As Long
+
+    BmpToPng = False
+    On Error GoTo Fail
+    Set img = CreateObject("WIA.ImageFile")
+    img.LoadFile bmp
+    w = img.Width
+    h = img.Height
+    Set ip = CreateObject("WIA.ImageProcess")
+    n = 0
+    cl = 0: ct = 0: cr = 0: cb = 0
+    If BEYAZ_KENARI_KIRP Then
+        st = CropBox(bmp, w, h, cl, ct, cr, cb)
+        If st = 2 Then LogLine "UYARI bos resim (model gorunmuyor): " & png
+        If st = 1 And (cl + ct + cr + cb) > 0 Then
+            n = n + 1
+            ip.Filters.Add ip.FilterInfos("Crop").FilterID
+            ip.Filters(n).Properties("Left").Value = cl
+            ip.Filters(n).Properties("Top").Value = ct
+            ip.Filters(n).Properties("Right").Value = cr
+            ip.Filters(n).Properties("Bottom").Value = cb
+        Else
+            cl = 0: ct = 0: cr = 0: cb = 0
+        End If
+    End If
+    nw = w - cl - cr
+    nh = h - ct - cb
+    If EN_BUYUK_KENAR > 0 Then
+        If nw > EN_BUYUK_KENAR Or nh > EN_BUYUK_KENAR Then
+            n = n + 1
+            ip.Filters.Add ip.FilterInfos("Scale").FilterID
+            ip.Filters(n).Properties("MaximumWidth").Value = EN_BUYUK_KENAR
+            ip.Filters(n).Properties("MaximumHeight").Value = EN_BUYUK_KENAR
+        End If
+    End If
+    n = n + 1
+    ip.Filters.Add ip.FilterInfos("Convert").FilterID
+    ip.Filters(n).Properties("FormatID").Value = WIA_PNG
+    Set res = ip.Apply(img)
+    DelFile png
+    res.SaveFile png
+    BmpToPng = FileOk(png)
+    If Not BmpToPng Then errTxt = TR("PNG yaz{i}lamad{i}")
+    Exit Function
+Fail:
+    errTxt = "PNG: " & Err.Number & " " & Err.Description
+End Function
+
+' BMP'de modelin (beyaz olmayan piksellerin) cevresini bulur.
+' cl, ct, cr, cb: soldan, ustten, sagdan, alttan ATILACAK piksel sayisi.
+' Donus: 0 = okunamadi (kirpma yok), 1 = tamam, 2 = resim bos (hepsi beyaz)
+Function CropBox(bmp As String, ByVal w As Long, ByVal h As Long, cl As Long, ct As Long, cr As Long, cb As Long) As Long
+    Dim f As Integer, b() As Byte, off As Long, bw As Long, bh As Long, bpp As Long, stride As Long
+    Dim x As Long, y As Long, ro As Long, yTop As Long, yBot As Long, minX As Long, maxX As Long
+    Dim topDown As Boolean, bpx As Long, pad As Long, sz As Long, isOpen As Boolean
+    Const ADIM As Long = 2
+
+    CropBox = 0
+    cl = 0: ct = 0: cr = 0: cb = 0
+    isOpen = False
+    On Error GoTo Fail
+    f = FreeFile
+    Open bmp For Binary Access Read As #f
+    isOpen = True
+    sz = LOF(f)
+    If sz < 54 Then
+        Close #f
+        Exit Function
+    End If
+    ReDim b(0 To sz - 1)
+    Get #f, 1, b
+    Close #f
+    isOpen = False
+
+    If b(0) <> 66 Or b(1) <> 77 Then Exit Function        ' "BM"
+    off = Le32(b, 10)
+    bw = Le32(b, 18)
+    bh = Le32(b, 22)
+    bpp = b(28) + 256& * b(29)
+    If Le32(b, 30) <> 0 Then Exit Function                  ' sikistirilmis
+    If bpp <> 24 And bpp <> 32 Then Exit Function
+    topDown = (bh < 0)
+    If topDown Then bh = -bh
+    If bw <> w Or bh <> h Then Exit Function
+    If bw < 8 Or bh < 8 Then Exit Function
+    bpx = bpp \ 8
+    stride = ((bw * bpp + 31) \ 32) * 4
+    If off + stride * bh > sz Then Exit Function
+
+    ' ust
+    yTop = -1
+    For y = 0 To bh - 1 Step ADIM
+        If topDown Then ro = off + y * stride Else ro = off + (bh - 1 - y) * stride
+        If RowInk(b, ro, 0, bw - 1, ADIM, bpx) >= 0 Then
+            yTop = y
+            Exit For
+        End If
+    Next
+    If yTop < 0 Then
+        CropBox = 2
+        Exit Function
+    End If
+    ' alt
+    yBot = yTop
+    For y = bh - 1 To yTop Step -ADIM
+        If topDown Then ro = off + y * stride Else ro = off + (bh - 1 - y) * stride
+        If RowInk(b, ro, 0, bw - 1, ADIM, bpx) >= 0 Then
+            yBot = y
+            Exit For
+        End If
+    Next
+    ' sol / sag
+    minX = bw
+    maxX = -1
+    For y = yTop To yBot Step ADIM
+        If topDown Then ro = off + y * stride Else ro = off + (bh - 1 - y) * stride
+        If minX > 0 Then
+            x = RowInk(b, ro, 0, minX - 1, ADIM, bpx)
+            If x >= 0 Then minX = x
+        End If
+        If maxX < bw - 1 Then
+            x = RowInk(b, ro, bw - 1, maxX + 1, -ADIM, bpx)
+            If x >= 0 Then maxX = x
+        End If
+    Next
+    If minX >= bw Then minX = 0
+    If maxX < minX Then maxX = bw - 1
+
+    pad = maxX - minX + 1
+    If yBot - yTop + 1 > pad Then pad = yBot - yTop + 1
+    pad = CLng(pad * KENAR_PAYI) + ADIM + 1
+    cl = minX - pad
+    If cl < 0 Then cl = 0
+    ct = yTop - pad
+    If ct < 0 Then ct = 0
+    cr = (bw - 1 - maxX) - pad
+    If cr < 0 Then cr = 0
+    cb = (bh - 1 - yBot) - pad
+    If cb < 0 Then cb = 0
+    CropBox = 1
+    Exit Function
+Fail:
+    CropBox = 0
+    cl = 0: ct = 0: cr = 0: cb = 0
+    On Error Resume Next
+    If isOpen Then Close #f
+End Function
+
+' Satirda x0'dan x1'e (adim st; negatifse sagdan sola) beyaz olmayan ilk pikselin x'i; yoksa -1
+Function RowInk(b() As Byte, ByVal ro As Long, ByVal x0 As Long, ByVal x1 As Long, ByVal st As Long, ByVal bpx As Long) As Long
+    Dim x As Long, i As Long
+    RowInk = -1
+    For x = x0 To x1 Step st
+        i = ro + x * bpx
+        If b(i) < BEYAZ_ESIK Then
+            RowInk = x
+            Exit Function
+        ElseIf b(i + 1) < BEYAZ_ESIK Then
+            RowInk = x
+            Exit Function
+        ElseIf b(i + 2) < BEYAZ_ESIK Then
+            RowInk = x
+            Exit Function
+        End If
+    Next
+End Function
+
+Function Le32(b() As Byte, ByVal i As Long) As Long
+    Dim d As Double
+    d = b(i) + 256# * b(i + 1) + 65536# * b(i + 2) + 16777216# * b(i + 3)
+    If d >= 2147483648# Then d = d - 4294967296#
+    Le32 = CLng(d)
+End Function
+
+' ================= LISTE (CSV) VE LOG =================
+Sub StartCsv()
+    Dim ts As Object, hdr As Variant
+    hdr = Array("Montaj No", TR("Montaj Ad{i}"), TR("S{i}ra"), TR("T{u}r"), TR("Par{c}a No"), TR("Par{c}a Ad{i}"), _
+                "Adet", TR("Konfig{u}rasyon"), "TeminSekli", "Malzeme", TR("K{u}tle (kg)"), "Foto", "Model Yolu", "Not")
+    csvPath = fso.BuildPath(outRoot, CSV_ADI & ".csv")
+    Set ts = Nothing
+    On Error Resume Next
+    Set ts = fso.CreateTextFile(csvPath, True, True)
+    If ts Is Nothing Then
+        ' Dosya Excel'de acik olabilir: tarihli adla yaz
+        Err.Clear
+        csvPath = fso.BuildPath(outRoot, CSV_ADI & "_" & Format(Now, "yyyymmdd_hhnnss") & ".csv")
+        Set ts = fso.CreateTextFile(csvPath, True, True)
+    End If
+    If ts Is Nothing Then
+        nErr = nErr + 1
+        LogLine "HATA liste dosyasi olusturulamadi: " & csvPath
+        csvPath = ""
+        Exit Sub
+    End If
+    ts.WriteLine Join(hdr, vbTab)
+    ts.Close
+End Sub
+
+' Montajin kendi satiri + bilesenleri
+Sub WriteBlock(aKey As String)
+    Dim a As Variant, items As Object, keys As Variant, i As Long, it As Variant, s As String
+    Dim fn As String, dirP As String, rel As String, nt As String, st As String, k As String, m As Double
+    Dim mNo As String, mAd As String, f As String, names As Variant, kn As String, tur As String
+    Dim adet As Long, sn As Long, hn As Long
+
+    If csvPath = "" Then Exit Sub
+    a = asms(aKey)
+    fn = CStr(a(A_KLASOR))
+    dirP = fso.BuildPath(outRoot, fn)
+    mNo = CStr(a(A_NO))
+    mAd = CStr(a(A_AD))
+
+    nt = CStr(a(A_NOT))
+    f = fn & SUF_ISO & ".png"
+    If fso.FileExists(fso.BuildPath(dirP, f)) Then
+        rel = fn & "\" & f
+    Else
+        rel = ""
+        nt = AddNote(nt, "resim yok")
+    End If
+    names = a(A_PATLAMA)
+    If IsArray(names) Then nt = AddNote(nt, TR("patlatma g{o}r{u}n{u}m{u}: ") & (UBound(names) - LBound(names) + 1))
+    m = a(A_KUTLE)
+    kn = CStr(a(A_KNOT))
+    If massMap.Exists(aKey) Then
+        m = massMap(aKey)
+        kn = ""
+    End If
+    nt = AddNote(nt, kn)
+    s = CsvRow(mNo, mAd, 0, "Montaj", mNo, mAd, 1, a(A_KONF), a(A_TEMIN), "", MassTxt(m), rel, a(A_YOL), nt) & vbCrLf
+
+    Set items = asmItems(aKey)
+    keys = asmSort(aKey)
+    If IsArray(keys) Then
+        For i = LBound(keys) To UBound(keys)
+            k = keys(i)
+            it = items(k)
+            adet = it(I_ADET)
+            sn = it(I_SUPN)
+            hn = it(I_HIDN)
+            st = ""
+            If sn > 0 Then
+                If sn >= adet Then
+                    st = AddNote(st, TR("bast{i}r{i}lm{i}{s}"))
+                Else
+                    st = AddNote(st, sn & TR(" adedi bast{i}r{i}lm{i}{s}"))
+                End If
+            End If
+            If hn > 0 Then
+                If hn >= adet - sn Then
+                    st = AddNote(st, "gizliydi")
+                Else
+                    st = AddNote(st, hn & " adedi gizliydi")
+                End If
+            End If
+            If it(I_BOMN) > 0 Then st = AddNote(st, TR("BOM d{i}{s}{i}"))
+            st = AddNote(st, CStr(it(I_NOT)))
+
+            f = CStr(it(I_DOSYA)) & ".png"
+            If fso.FileExists(fso.BuildPath(dirP, f)) Then
+                rel = fn & "\" & f
+            Else
+                rel = ""
+                If InStr(st, "resim") = 0 Then st = AddNote(st, "resim yok")
+            End If
+
+            m = it(I_KUTLE)
+            kn = CStr(it(I_KNOT))
+            If massMap.Exists(k) Then
+                m = massMap(k)
+                kn = ""
+            End If
+            st = AddNote(st, kn)
+
+            Select Case it(I_TUR)
+                Case T_MONTAJ: tur = "Montaj"
+                Case T_HIRDAVAT: tur = TR("H{i}rdavat")
+                Case Else: tur = TR("Par{c}a")
+            End Select
+            s = s & CsvRow(mNo, mAd, i - LBound(keys) + 1, tur, it(I_NO), it(I_AD), adet, it(I_KONF), it(I_TEMIN), _
+                           it(I_MALZ), MassTxt(m), rel, it(I_YOL), st) & vbCrLf
+        Next
+    End If
+    If Not AppendFile(csvPath, s) Then
+        nErr = nErr + 1
+        LogLine "HATA liste dosyasina yazilamadi (" & mNo & "): " & csvPath
+    End If
+End Sub
+
+Function CsvRow(ParamArray f() As Variant) As String
+    Dim i As Long, s As String, v As String
+    For i = LBound(f) To UBound(f)
+        v = CStr(f(i))
+        v = Replace(v, vbTab, " ")
+        v = Replace(v, vbCr, " ")
+        v = Replace(v, vbLf, " ")
+        If i > LBound(f) Then s = s & vbTab
+        s = s & v
+    Next
+    CsvRow = s
+End Function
+
+Function MassTxt(ByVal m As Double) As String
+    If m < 0 Then
+        MassTxt = ""
+    Else
+        MassTxt = Format(m, "0.000")
+    End If
+End Function
+
+Function AppendFile(p As String, s As String) As Boolean
+    Dim ts As Object
+    AppendFile = False
+    On Error GoTo Fail
+    Set ts = fso.OpenTextFile(p, 8, True, -1)    ' 8 = sona ekle, -1 = Unicode
+    ts.Write s
+    ts.Close
+    AppendFile = True
+    Exit Function
+Fail:
+    AppendFile = False
+End Function
+
+Sub StartLog(asmPath As String)
+    Dim ts As Object
+    On Error Resume Next
+    Set ts = fso.CreateTextFile(logPath, True, True)
+    ts.WriteLine "MontajFoto " & Format(Now, "dd.mm.yyyy hh:nn:ss")
+    ts.WriteLine "Montaj: " & asmPath
+    ts.WriteLine "Cikti : " & outRoot
+    ts.WriteLine ""
+    ts.Close
+End Sub
+
+Sub LogLine(s As String)
+    On Error Resume Next
+    AppendFile logPath, Format(Now, "hh:nn:ss") & "  " & s & vbCrLf
+End Sub
+
+' ================= SISTEM AYARLARI =================
+' Beyaz duz arka plan + uclu eksen kapali. Asil degerler once kayit defterine yazilir.
+Sub ApplySettings()
+    Dim o305 As Long, o99 As Long, o205 As Boolean
+    o305 = swApp.GetUserPreferenceIntegerValue(swColorsBackgroundAppearance)
+    o99 = swApp.GetUserPreferenceIntegerValue(swSystemColorsViewportBackground)
+    o205 = swApp.GetUserPreferenceToggle(swDisplayReferenceTriad)
+    SaveSetting REG_APP, REG_FOTO, "ORJ_305", CStr(o305)
+    SaveSetting REG_APP, REG_FOTO, "ORJ_99", CStr(o99)
+    SaveSetting REG_APP, REG_FOTO, "ORJ_205", IIf(o205, "1", "0")
+    SaveSetting REG_APP, REG_FOTO, "BEKLEYEN", "1"
+    swApp.SetUserPreferenceIntegerValue swColorsBackgroundAppearance, 0          ' duz renk
+    swApp.SetUserPreferenceIntegerValue swSystemColorsViewportBackground, 16777215 ' beyaz
+    swApp.SetUserPreferenceToggle swDisplayReferenceTriad, False
+End Sub
+
+' Bekleyen geri yukleme varsa asil degerleri geri yazar. Donus: geri yukleme yapildi mi
+Function RestoreSettings() As Boolean
+    Dim s As String
+    RestoreSettings = False
+    If GetSetting(REG_APP, REG_FOTO, "BEKLEYEN", "") <> "1" Then Exit Function
+    On Error Resume Next
+    s = GetSetting(REG_APP, REG_FOTO, "ORJ_305", "")
+    If IsNumeric(s) Then swApp.SetUserPreferenceIntegerValue swColorsBackgroundAppearance, CLng(s)
+    s = GetSetting(REG_APP, REG_FOTO, "ORJ_99", "")
+    If IsNumeric(s) Then swApp.SetUserPreferenceIntegerValue swSystemColorsViewportBackground, CLng(s)
+    s = GetSetting(REG_APP, REG_FOTO, "ORJ_205", "")
+    If s = "1" Then swApp.SetUserPreferenceToggle swDisplayReferenceTriad, True
+    If s = "0" Then swApp.SetUserPreferenceToggle swDisplayReferenceTriad, False
+    SaveSetting REG_APP, REG_FOTO, "BEKLEYEN", "0"
+    RestoreSettings = True
+End Function
+
+' ================= ILERLEME / IPTAL =================
+Sub PbStart(ByVal mx As Long, t As String)
+    pbOn = False
+    pbPos = 0
+    pbMax = mx
+    If pbMax < 1 Then pbMax = 1
+    Set pb = Nothing
+    On Error Resume Next
+    swApp.GetUserProgressBar pb
+    If Not pb Is Nothing Then
+        pb.Start 0, pbMax, t
+        pbOn = True
+    End If
+End Sub
+
+Sub PbEnd()
+    On Error Resume Next
+    If pbOn Then pb.[End]
+    pbOn = False
+    Set pb = Nothing
+End Sub
+
+Sub PbTitle(t As String)
+    On Error Resume Next
+    If pbOn Then pb.UpdateTitle t
+End Sub
+
+' Bir adim ilerler; Esc ya da _DUR.txt ile iptal istenirse sorar
+Sub PbStep(t As String)
+    Dim r As Long, n As Long
+    pbPos = pbPos + 1
+    If pbOn Then
+        n = pbPos
+        If n > pbMax Then n = pbMax
+        On Error Resume Next
+        If t <> "" Then pb.UpdateTitle t & "  (" & pbPos & "/" & pbMax & ")"
+        r = 1
+        r = pb.UpdateProgress(n)
+        On Error GoTo 0
+        If r = swUpdateProgressError_UserCancel Then AskCancel
+    End If
+    If Not cancelled Then
+        If fso.FileExists(fso.BuildPath(outRoot, DUR_DOSYASI)) Then
+            DelFile fso.BuildPath(outRoot, DUR_DOSYASI)
+            cancelled = True
+        End If
+    End If
+    DoEvents
+End Sub
+
+Sub AskCancel()
+    If cancelled Then Exit Sub
+    If MsgBox(TR("{I}{s}lem iptal edilsin mi?" & vbCrLf & vbCrLf & _
+                 "Evet = dur (al{i}nan resimler kal{i}r, sonra kald{i}{g}{i} yerden devam edilebilir)" & vbCrLf & _
+                 "Hay{i}r = devam et"), vbYesNo + vbQuestion, BASLIK) = vbYes Then
+        cancelled = True
+    Else
+        ' Cubuk iptal durumunda kalmasin diye yeniden baslatilir
+        On Error Resume Next
+        pb.[End]
+        pb.Start 0, pbMax, "MontajFoto"
+        pb.UpdateProgress pbPos
+    End If
+End Sub
+
+' ================= OZELLIKLER =================
+Sub LoadNames()
+    P_TEMIN = Trim(DecTxt(GetSetting(REG_APP, REG_SEC, "P_TEMIN", "")))
+    If P_TEMIN = "" Then P_TEMIN = VARSAYILAN_TEMIN_ADI
+    T_HAZIR = Trim(DecTxt(GetSetting(REG_APP, REG_SEC, "V_HAZIR", "")))
+    If T_HAZIR = "" Then T_HAZIR = TR("Haz{i}r Al{i}m")
+    P_AD = TR("Par{c}a Ad{i}")
+    P_NO = TR("Par{c}aNo")
+End Sub
+
+' Once bilesenin konfigurasyon sekmesi, bossa Custom sekmesi
+Function ReadProp(mdoc As Object, cfg As String, nm As String, alt As String) As String
+    Dim v As String, cpm As Object
+    v = ""
+    On Error Resume Next
+    If cfg <> "" Then
+        Set cpm = Nothing
+        Set cpm = mdoc.Extension.CustomPropertyManager(cfg)
+        v = PropAny(cpm, nm, alt)
+    End If
+    If v = "" Then
+        Set cpm = Nothing
+        Set cpm = mdoc.Extension.CustomPropertyManager("")
+        v = PropAny(cpm, nm, alt)
+    End If
+    If Left(v, 1) = "$" Then v = ""      ' cozulmemis baglanti ($PRP: ...)
+    ReadProp = v
+End Function
+
+' Ozellik adi birebir yoksa yazim farklari da kabul edilir ("Parca Adi", "PARCA_ADI" ...)
+Function PropAny(cpm As Object, nm As String, alt As String) As String
+    Dim nms As Variant, i As Long, want As String, n As String
+    PropAny = ""
+    If cpm Is Nothing Then Exit Function
+    PropAny = PropText(cpm, nm)
+    If PropAny <> "" Then Exit Function
+    want = Norm(nm)
+    nms = Empty
+    On Error Resume Next
+    nms = cpm.GetNames
+    On Error GoTo 0
+    If Not IsArray(nms) Then Exit Function
+    For i = LBound(nms) To UBound(nms)
+        n = Norm(CStr(nms(i)))
+        If n = want Or (alt <> "" And n = alt) Then
+            PropAny = PropText(cpm, CStr(nms(i)))
+            If PropAny <> "" Then Exit Function
+        End If
+    Next
+End Function
+
+Function PropText(cpm As Object, nm As String) As String
+    Dim valOut As String, resOut As String, wasRes As Boolean
+    On Error Resume Next
+    cpm.Get5 nm, False, valOut, resOut, wasRes
+    PropText = Trim(resOut)
+    If PropText = "" Then PropText = Trim(valOut)
+End Function
+
+' Parcaya atanmis SolidWorks malzemesi; atanmamissa ""
+Function ReadMaterial(mdoc As Object, cfg As String) As String
+    Dim db As String
+    ReadMaterial = ""
+    On Error Resume Next
+    ReadMaterial = Trim(mdoc.GetMaterialPropertyName2(cfg, db))
+End Function
+
+Function ActiveCfg(d As Object) As String
+    ActiveCfg = ""
+    On Error Resume Next
+    ActiveCfg = d.ConfigurationManager.ActiveConfiguration.Name
+End Function
+
+' Kutle (kg); alinamazsa -1
+Function MassOf(mdoc As Object) As Double
+    Dim mp As Object, m As Double
+    MassOf = -1
+    If mdoc Is Nothing Then Exit Function
+    Set mp = Nothing
+    On Error Resume Next
+    Set mp = mdoc.Extension.CreateMassProperty
+    If Not mp Is Nothing Then
+        Err.Clear
+        m = -1
+        m = mp.Mass
+        If Err.Number = 0 And m >= 0 Then MassOf = m
+    End If
+End Function
+
+' ================= DOSYA YARDIMCILARI =================
+Function EnsureFolder(ByVal p As String) As Boolean
+    Dim par As String
+    EnsureFolder = False
+    On Error GoTo Fail
+    If fso.FolderExists(p) Then
+        EnsureFolder = True
+        Exit Function
+    End If
+    par = fso.GetParentFolderName(p)
+    If par <> "" Then
+        If Not fso.FolderExists(par) Then
+            If Not EnsureFolder(par) Then Exit Function
+        End If
+    End If
+    fso.CreateFolder p
+    EnsureFolder = True
+    Exit Function
+Fail:
+    EnsureFolder = False
+End Function
+
+Function FileOk(p As String) As Boolean
+    FileOk = False
+    On Error Resume Next
+    If fso.FileExists(p) Then FileOk = (fso.GetFile(p).Size > 0)
+End Function
+
+Sub DelFile(p As String)
+    On Error Resume Next
+    If fso.FileExists(p) Then fso.DeleteFile p, True
+End Sub
+
+Function CopyImg(src As String, dst As String) As Boolean
+    CopyImg = False
+    On Error GoTo Fail
+    fso.CopyFile src, dst, True
+    CopyImg = True
+    Exit Function
+Fail:
+    CopyImg = False
+End Function
+
+' ================= YARDIMCILAR =================
+Function NewDict() As Object
+    Set NewDict = CreateObject("Scripting.Dictionary")
+    NewDict.CompareMode = 1
+End Function
+
+Function Cat(ByVal a As String, ByVal b As String, sep As String) As String
+    If b = "" Then
+        Cat = a
+    ElseIf a = "" Then
+        Cat = b
+    Else
+        Cat = a & sep & b
+    End If
+End Function
+
+Function AddNote(ByVal a As String, ByVal b As String) As String
+    AddNote = Cat(a, b, " | ")
+End Function
+
+' sk'ye gore sirala, ks birlikte tasinir
+Sub QSort(sk() As String, ks() As String, ByVal lo As Long, ByVal hi As Long)
+    Dim i As Long, j As Long, pv As String, t As String
+    If lo >= hi Then Exit Sub
+    i = lo: j = hi
+    pv = sk((lo + hi) \ 2)
+    Do While i <= j
+        Do While StrComp(sk(i), pv, vbTextCompare) < 0: i = i + 1: Loop
+        Do While StrComp(sk(j), pv, vbTextCompare) > 0: j = j - 1: Loop
+        If i <= j Then
+            t = sk(i): sk(i) = sk(j): sk(j) = t
+            t = ks(i): ks(i) = ks(j): ks(j) = t
+            i = i + 1: j = j - 1
+        End If
+    Loop
+    If lo < j Then QSort sk, ks, lo, j
+    If i < hi Then QSort sk, ks, i, hi
+End Sub
+
+' Yalnizca A-Z harflerini kucultur / buyutur (Turkce yerel ayarda I-i donusumu sorun cikarmasin diye)
+Function AsciiLow(ByVal s As String) As String
+    Dim i As Long, c As Long, r As String
+    r = s
+    For i = 1 To Len(s)
+        c = AscW(Mid(s, i, 1))
+        If c >= 65 And c <= 90 Then Mid(r, i, 1) = ChrW(c + 32)
+    Next
+    AsciiLow = r
+End Function
+
+Function AsciiUp(ByVal s As String) As String
+    Dim i As Long, c As Long, r As String
+    r = s
+    For i = 1 To Len(s)
+        c = AscW(Mid(s, i, 1))
+        If c >= 97 And c <= 122 Then Mid(r, i, 1) = ChrW(c - 32)
+    Next
+    AsciiUp = r
+End Function
+
+' Karsilastirma icin: kucuk harf, Turkce harfler sadelesir, bosluk, alt cizgi ve tire atilir
+Function Norm(ByVal s As String) As String
+    s = LCase(s)
+    s = Replace(s, ChrW(304), "i"): s = Replace(s, ChrW(305), "i")
+    s = Replace(s, ChrW(350), "s"): s = Replace(s, ChrW(351), "s")
+    s = Replace(s, ChrW(286), "g"): s = Replace(s, ChrW(287), "g")
+    s = Replace(s, ChrW(199), "c"): s = Replace(s, ChrW(231), "c")
+    s = Replace(s, ChrW(214), "o"): s = Replace(s, ChrW(246), "o")
+    s = Replace(s, ChrW(220), "u"): s = Replace(s, ChrW(252), "u")
+    s = Replace(s, ChrW(775), "")
+    s = Replace(s, "I", "i")
+    s = Replace(s, " ", ""): s = Replace(s, "_", ""): s = Replace(s, "-", "")
+    Norm = Trim(s)
+End Function
+
+' Kayit defterindeki TopluOzellik ayarlari: g -> &#287; biciminde saklanir
+Function DecTxt(ByVal s As String) As String
+    Dim p As Long, q As Long, r As String, num As String
+    p = InStr(s, "&#")
+    Do While p > 0
+        q = InStr(p, s, ";")
+        If q = 0 Then Exit Do
+        num = Mid(s, p + 2, q - p - 2)
+        If num <> "" And num Like String(Len(num), "#") And Len(num) <= 5 Then
+            r = r & Left(s, p - 1) & ChrW(CLng(num))
+            s = Mid(s, q + 1)
+        Else
+            r = r & Left(s, p + 1)
+            s = Mid(s, p + 2)
+        End If
+        p = InStr(s, "&#")
+    Loop
+    DecTxt = r & s
+End Function
+
+' Turkce harf kodlari: {g}=g yumusak, {i}=noktasiz i, {I}=noktali I, {s}=s cedilla, {c}, {o}, {u}
+' (makro dosyasi duz ASCII kalsin diye)
+Function TR(ByVal s As String) As String
+    s = Replace(s, "{g}", ChrW(287)): s = Replace(s, "{G}", ChrW(286))
+    s = Replace(s, "{i}", ChrW(305)): s = Replace(s, "{I}", ChrW(304))
+    s = Replace(s, "{s}", ChrW(351)): s = Replace(s, "{S}", ChrW(350))
+    s = Replace(s, "{c}", ChrW(231)): s = Replace(s, "{C}", ChrW(199))
+    s = Replace(s, "{o}", ChrW(246)): s = Replace(s, "{O}", ChrW(214))
+    s = Replace(s, "{u}", ChrW(252)): s = Replace(s, "{U}", ChrW(220))
+    TR = s
+End Function

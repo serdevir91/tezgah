@@ -2,508 +2,545 @@
  "macros": [
   {
    "file": "MalzemeAta.swb",
-   "title": "Malzeme ata",
+   "title": "Assign material",
    "order": 1,
-   "description": "Malzemesi boş parçalara seçilen malzemeyi atar. Malzemesi olan parçaya dokunmaz.",
+   "description": "Assigns the chosen material to parts that have none. Parts that already have a material are left alone.",
    "params": [
     {
      "key": "SCOPE",
-     "label": "Kapsam",
+     "label": "Scope",
      "type": "choice",
      "default": "folder",
      "choices": [
       [
        "folder",
-       "Klasördeki parçalar"
+       "Parts in folder"
       ],
       [
        "active",
-       "Açık parça"
+       "Open part"
       ]
      ]
     },
     {
      "key": "FOLDER",
-     "label": "Klasör",
+     "label": "Folder",
      "type": "folder",
      "from": "folder"
     },
     {
      "key": "MATERIAL",
-     "label": "Malzeme adı",
+     "label": "Material name",
      "type": "material",
-     "help": "SolidWorks kütüphanesindeki adıyla birebir (örnek: AISI 304)"
+     "help": "Exactly as named in the SOLIDWORKS library (e.g. AISI 304)"
     },
     {
      "key": "DB",
-     "label": "Kütüphane",
+     "label": "Library",
      "type": "text",
-     "help": "Boş = ilk bulunan"
+     "help": "Empty = first match"
     }
-   ]
+   ],
+   "group": "Properties"
   },
   {
    "file": "TopluOzellik.swb",
-   "title": "Toplu özellik yaz",
+   "title": "Batch properties",
    "order": 2,
-   "description": "Malzeme, Ağırlık, TeminŞekli ve Adet özelliklerini tüm parça ve montajlara yazar.",
+   "description": "Writes Material, Weight, procurement type (TeminSekli, detected from geometry) and Quantity to every part and assembly.",
    "params": [
     {
      "key": "OPT.FOLDER",
-     "label": "Klasör",
+     "label": "Folder",
      "type": "folder",
      "from": "folder"
     },
     {
      "key": "OPT.ASM",
-     "label": "Ana montaj (adet için)",
+     "label": "Main assembly (for quantity)",
      "type": "asm",
      "from": "asm"
     },
     {
      "key": "OPT.SUBFOLDERS",
-     "label": "Alt klasörler",
+     "label": "Include subfolders",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.CFGMODE",
-     "label": "Konfigürasyon özellikleri",
+     "label": "Configuration properties",
      "type": "choice",
      "default": "all",
      "choices": [
       [
        "all",
-       "Tüm konfigürasyonlar"
+       "All configurations"
       ],
       [
        "active",
-       "Sadece aktif"
+       "Active only"
       ],
       [
        "none",
-       "Hiçbiri"
+       "None"
       ]
      ]
     },
     {
      "key": "OPT.OVERWRITE",
-     "label": "Dolu TeminŞekli değerlerinin üstüne yaz",
+     "label": "Overwrite filled procurement values",
      "type": "bool",
      "default": "0"
     },
     {
+     "key": "OPT.KEEPHAZIR",
+     "label": "Keep manually entered \"Hazir Alim\" (purchased)",
+     "type": "bool",
+     "default": "1"
+    },
+    {
+     "key": "OPT.PROFIL",
+     "label": "Profile parts (IPE, UPN, box, tube)",
+     "type": "choice",
+     "default": "hazir",
+     "choices": [
+      [
+       "hazir",
+       "Purchased (Hazir Alim)"
+      ],
+      [
+       "kaynak",
+       "Welded fabrication (Kaynakli Imalat)"
+      ]
+     ]
+    },
+    {
+     "key": "OPT.ONLYUSED",
+     "label": "Skip parts not used in the main assembly",
+     "type": "bool",
+     "default": "1"
+    },
+    {
      "key": "OPT.ADET",
-     "label": "Adet yaz",
+     "label": "Write quantity",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.DRYRUN",
-     "label": "Deneme modu (hiçbir şey yazılmaz)",
+     "label": "Dry run (writes nothing)",
      "type": "bool",
      "default": "0"
     },
     {
      "key": "OPT.REPORT",
-     "label": "Rapor dosyası",
+     "label": "Report file",
      "type": "bool",
      "default": "1"
     }
-   ]
+   ],
+   "group": "Properties"
   },
   {
    "file": "OtomatikTeknikResim.swb",
-   "title": "Otomatik teknik resim",
+   "title": "Auto drawings",
    "order": 3,
-   "description": "Parça ve montajların teknik resmini kendi şablonunla oluşturur.",
+   "description": "Creates drawings of parts and assemblies with your own template.",
    "params": [
     {
      "key": "FOLDER",
-     "label": "Klasör",
+     "label": "Folder",
      "type": "folder",
      "from": "folder"
     },
     {
      "key": "TEMPLATE",
-     "label": "Resim şablonu (.drwdot)",
+     "label": "Drawing template (.drwdot)",
      "type": "template",
      "from": "template"
     }
-   ]
+   ],
+   "group": "Drawings"
   },
   {
    "file": "OlcuEkle.swb",
-   "title": "Ölçü ekle",
+   "title": "Add dimensions",
    "order": 4,
-   "description": "Ölçüsü olmayan teknik resimlere düzenli ölçü ekler.",
+   "description": "Adds tidy dimensions to drawings that have none.",
    "params": [
     {
      "key": "FOLDER",
-     "label": "Klasör",
+     "label": "Folder",
      "type": "folder",
      "from": "folder"
     }
-   ]
+   ],
+   "group": "Drawings"
   },
   {
    "file": "OtomatikPatlatma.swb",
-   "title": "Otomatik patlatma",
+   "title": "Auto explode",
    "order": 5,
-   "description": "Montajları gerçek söküm sırasıyla patlatır; çok parçalıysa kademelere böler.",
+   "description": "Explodes assemblies in real disassembly order; large assemblies are split into stages.",
    "params": [
     {
      "key": "OPT.SCOPE",
-     "label": "Kapsam",
+     "label": "Scope",
      "type": "choice",
      "default": "active",
      "choices": [
       [
        "active",
-       "Ana montaj"
+       "Main assembly"
       ],
       [
        "folder",
-       "Klasördeki tüm montajlar"
+       "All assemblies in folder"
       ]
      ]
     },
     {
      "key": "OPEN",
-     "label": "Ana montaj",
+     "label": "Main assembly",
      "type": "asm",
      "from": "asm",
-     "help": "Kapsam ana montajsa SolidWorks'te açılır"
+     "help": "Opened in SOLIDWORKS when the scope is the main assembly"
     },
     {
      "key": "OPT.FOLDER",
-     "label": "Klasör",
+     "label": "Folder",
      "type": "folder",
      "from": "folder"
     },
     {
      "key": "OPT.SUBASM",
-     "label": "Alt montajları da patlat",
+     "label": "Explode subassemblies too",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.MODE",
-     "label": "Yön",
+     "label": "Direction",
      "type": "choice",
      "default": "mate",
      "choices": [
       [
        "mate",
-       "Mate ilişkilerine göre"
+       "From mates"
       ],
       [
        "geom",
-       "Sadece geometriye göre"
+       "From geometry only"
       ]
      ]
     },
     {
      "key": "OPT.STAGEMAX",
-     "label": "Kademe sınırı (bileşen)",
+     "label": "Stage limit (components)",
      "type": "int",
      "default": "15"
     },
     {
      "key": "OPT.DRYRUN",
-     "label": "Deneme modu",
+     "label": "Dry run",
      "type": "bool",
      "default": "0"
     },
     {
      "key": "OPT.REPORT",
-     "label": "Rapor dosyası",
+     "label": "Report file",
      "type": "bool",
      "default": "1"
     }
-   ]
+   ],
+   "group": "Assembly"
   },
   {
    "file": "PatlatmaResmi.swb",
-   "title": "Patlatma resmi (BOM + balon)",
+   "title": "Exploded drawing (BOM + balloons)",
    "order": 6,
-   "description": "Montajın patlatma teknik resmini BOM ve balonlarla oluşturur.",
+   "description": "Creates the exploded-view drawing of an assembly with BOM and balloons.",
    "params": [
     {
      "key": "OPT.SCOPE",
-     "label": "Kapsam",
+     "label": "Scope",
      "type": "choice",
      "default": "active",
      "choices": [
       [
        "active",
-       "Ana montaj"
+       "Main assembly"
       ],
       [
        "folder",
-       "Klasördeki tüm montajlar"
+       "All assemblies in folder"
       ]
      ]
     },
     {
      "key": "OPEN",
-     "label": "Ana montaj",
+     "label": "Main assembly",
      "type": "asm",
      "from": "asm"
     },
     {
      "key": "OPT.FOLDER",
-     "label": "Klasör",
+     "label": "Folder",
      "type": "folder",
      "from": "folder"
     },
     {
      "key": "OPT.TEMPLATE",
-     "label": "Resim şablonu (.drwdot)",
+     "label": "Drawing template (.drwdot)",
      "type": "template",
      "from": "template"
     },
     {
      "key": "OPT.BOMTYPE",
-     "label": "BOM türü",
+     "label": "BOM type",
      "type": "choice",
      "default": "2",
      "choices": [
       [
        "2",
-       "Sadece üst seviye"
+       "Top level only"
       ],
       [
        "1",
-       "Sadece parçalar"
+       "Parts only"
       ],
       [
        "3",
-       "Girintili"
+       "Indented"
       ]
      ]
     },
     {
      "key": "OPT.OVERWRITE",
-     "label": "Var olan resmin üstüne yaz",
+     "label": "Overwrite existing drawing",
      "type": "bool",
      "default": "0"
     },
     {
      "key": "OPT.REPORT",
-     "label": "Rapor dosyası",
+     "label": "Report file",
      "type": "bool",
      "default": "1"
     }
-   ]
+   ],
+   "group": "Assembly"
   },
   {
    "file": "TopluPDF.swb",
-   "title": "Toplu PDF",
+   "title": "Batch PDF",
    "order": 7,
-   "description": "Teknik resimleri PDF'e çevirir (güncel PDF'ler atlanır).",
+   "description": "Saves drawings as PDF (up-to-date PDFs are skipped).",
    "params": [
     {
      "key": "SCOPE",
-     "label": "Kapsam",
+     "label": "Scope",
      "type": "choice",
      "default": "folder",
      "choices": [
       [
        "folder",
-       "Klasördeki resimler"
+       "Drawings in folder"
       ],
       [
        "active",
-       "Açık resim"
+       "Open drawing"
       ]
      ]
     },
     {
      "key": "FOLDER",
-     "label": "Klasör",
+     "label": "Folder",
      "type": "folder",
      "from": "folder"
     }
-   ]
+   ],
+   "group": "Drawings"
   },
   {
    "file": "GorselAktar.swb",
-   "title": "Görselleri ve BOM'u aktar",
+   "title": "Export images and BOM",
    "order": 8,
-   "description": "Montaj, patlatma kademeleri ve her parçanın görselini manifest.tsv (BOM) ile dışa aktarır. Görsel Kataloğu bu klasörü okur.",
+   "description": "Exports images of the assembly, its explode stages and every part with a manifest.tsv (BOM).",
    "outputs": "images",
    "params": [
     {
      "key": "SCOPE",
-     "label": "Kapsam",
+     "label": "Scope",
      "type": "choice",
      "default": "file",
      "choices": [
       [
        "file",
-       "Ana montaj dosyası"
+       "Main assembly file"
       ],
       [
        "active",
-       "SolidWorks'te açık montaj"
+       "Assembly open in SOLIDWORKS"
       ]
      ]
     },
     {
      "key": "ASM",
-     "label": "Ana montaj",
+     "label": "Main assembly",
      "type": "asm",
      "from": "asm"
     },
     {
      "key": "OUT",
-     "label": "Çıktı klasörü",
+     "label": "Output folder",
      "type": "folder",
-     "help": "Boş = montajın yanında <montaj>_Gorseller"
+     "help": "Empty = <assembly>_Gorseller next to the assembly"
     },
     {
      "key": "STAGES",
-     "label": "Patlatma / kademe görselleri",
+     "label": "Explode / stage images",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "PARTS",
-     "label": "Parça görselleri",
+     "label": "Part images",
      "type": "bool",
      "default": "1"
     }
-   ]
+   ],
+   "group": "Assembly"
   },
   {
    "file": "KaynakCentik.swb",
-   "title": "Kaynak çentiği (tırnak-yuva)",
+   "title": "Weld tabs and slots",
    "order": 9,
-   "description": "SolidWorks'te açık kaynaklı parçada profil birleşimlerine erkek-dişi çentik açar. Ucu dayanan profile tırnak, üzerine dayanılan profile yuva.",
+   "description": "Cuts tab-and-slot joints at profile joints of the open weldment. The butting profile gets the tab, the profile it rests on gets the slot.",
    "params": [
     {
      "key": "OPT.PROFILE",
-     "label": "Sadece bu profiller",
+     "label": "Only these profiles",
      "type": "text",
-     "help": "Boş = hepsi. Örnek: 40x40x2;30x30x2"
+     "help": "Empty = all. Example: 40x40x2;30x30x2"
     },
     {
      "key": "OPT.TABW",
-     "label": "Tırnak genişliği (mm)",
+     "label": "Tab width (mm)",
      "type": "text",
      "default": "0",
-     "help": "0 = otomatik (duvarın yüzde 40'ı, en çok 25 mm)"
+     "help": "0 = automatic (40% of the wall, max 25 mm)"
     },
     {
      "key": "OPT.TABN",
-     "label": "Duvar başına tırnak",
+     "label": "Tabs per wall",
      "type": "int",
      "default": "1"
     },
     {
      "key": "OPT.TABLEN",
-     "label": "Tırnak boyu (mm)",
+     "label": "Tab length (mm)",
      "type": "text",
      "default": "0",
-     "help": "0 = dişinin et kalınlığı"
+     "help": "0 = wall thickness of the slotted profile"
     },
     {
      "key": "OPT.CLR",
-     "label": "Yuva boşluğu (mm)",
+     "label": "Slot clearance (mm)",
      "type": "text",
      "default": "0.2"
     },
     {
      "key": "OPT.MARGIN",
-     "label": "Kenar payı (mm)",
+     "label": "Edge margin (mm)",
      "type": "text",
      "default": "1"
     },
     {
      "key": "OPT.WALLS",
-     "label": "Duvarlar",
+     "label": "Walls",
      "type": "choice",
      "default": "all",
      "choices": [
       [
        "all",
-       "Sığan tüm duvarlar"
+       "All walls that fit"
       ],
       [
        "along",
-       "Dişi profil boyunca"
+       "Along the slotted profile"
       ],
       [
        "across",
-       "Dişi profile dik"
+       "Across the slotted profile"
       ]
      ]
     },
     {
      "key": "OPT.MEMBERS",
-     "label": "Sadece yapısal elemanlar",
+     "label": "Structural members only",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.DRYRUN",
-     "label": "Deneme modu (hiçbir şey değişmez)",
+     "label": "Dry run (changes nothing)",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.REPORT",
-     "label": "Rapor dosyası",
+     "label": "Report file",
      "type": "bool",
      "default": "1"
     }
-   ]
+   ],
+   "group": "Sheet / Profile"
   },
   {
    "file": "SacDWG.swb",
-   "title": "Sac metal DWG (lazer)",
+   "title": "Sheet metal DWG (laser)",
    "order": 10,
-   "description": "Sac metal parçaların düz desenini lazer kesim için DWG/DXF olarak tek seferde kaydeder; kalınlığa göre klasörler ve kesim listesi.",
+   "description": "Saves flat patterns of sheet metal parts as DWG/DXF for laser cutting in one go, with thickness folders and a cut list.",
    "params": [
     {
      "key": "OPT.SCOPE",
-     "label": "Kapsam",
+     "label": "Scope",
      "type": "choice",
      "default": "active",
      "choices": [
       [
        "active",
-       "Ana montaj"
+       "Main assembly"
       ],
       [
        "folder",
-       "Klasördeki tüm parçalar"
+       "All parts in folder"
       ]
      ]
     },
     {
      "key": "OPEN",
-     "label": "Ana montaj",
+     "label": "Main assembly",
      "type": "asm",
      "from": "asm",
-     "help": "Kapsam ana montajsa SolidWorks'te açılır"
+     "help": "Opened in SOLIDWORKS when the scope is the main assembly"
     },
     {
      "key": "OPT.FOLDER",
-     "label": "Klasör",
+     "label": "Folder",
      "type": "folder",
      "from": "folder"
     },
     {
      "key": "OPT.SUBFOLDERS",
-     "label": "Alt klasörler",
+     "label": "Include subfolders",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.FORMAT",
-     "label": "Dosya türü",
+     "label": "File type",
      "type": "choice",
      "default": "dwg",
      "choices": [
@@ -519,290 +556,293 @@
     },
     {
      "key": "OPT.GROUP",
-     "label": "Alt klasörler",
+     "label": "Subfolders",
      "type": "choice",
      "default": "thk",
      "choices": [
       [
        "thk",
-       "Kalınlığa göre"
+       "By thickness"
       ],
       [
        "thkmat",
-       "Kalınlık + malzeme"
+       "Thickness + material"
       ],
       [
        "none",
-       "Ayırma"
+       "None"
       ]
      ]
     },
     {
      "key": "OPT.NAMETHK",
-     "label": "Dosya adına kalınlık",
+     "label": "Thickness in file name",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.NAMEQTY",
-     "label": "Dosya adına adet",
+     "label": "Quantity in file name",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.BENDLINES",
-     "label": "Büküm çizgileri",
+     "label": "Bend lines",
      "type": "bool",
      "default": "0"
     },
     {
      "key": "OPT.BENDPDF",
-     "label": "Bükümlü parçaların resmi PDF",
+     "label": "PDF drawing of bent parts",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.CSV",
-     "label": "Kesim listesi (CSV)",
+     "label": "Cut list (CSV)",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.REPORT",
-     "label": "Rapor dosyası",
+     "label": "Report file",
      "type": "bool",
      "default": "1"
     }
-   ]
+   ],
+   "group": "Sheet / Profile"
   },
   {
    "file": "ProfilAyir.swb",
-   "title": "Profil ayır (SLDPRT + STEP)",
+   "title": "Split profiles (SLDPRT + STEP)",
    "order": 11,
-   "description": "Kaynaklı şasenin tüm profillerini ayrı SLDPRT ve STEP olarak, ölçü ve boy adıyla (Kutu_20x20x2_L450_4adet) ayrı klasörde toplar; profil listesi yazar.",
+   "description": "Saves every profile of a weldment as separate SLDPRT and STEP files named by size and length (Kutu_20x20x2_L450_4adet) and writes a profile list.",
    "params": [
     {
      "key": "OPT.SCOPE",
-     "label": "Kapsam",
+     "label": "Scope",
      "type": "choice",
      "default": "active",
      "choices": [
       [
        "active",
-       "Açık parça/montaj"
+       "Open part/assembly"
       ],
       [
        "folder",
-       "Klasördeki tüm parçalar"
+       "All parts in folder"
       ]
      ]
     },
     {
      "key": "OPEN",
-     "label": "Ana montaj",
+     "label": "Main assembly",
      "type": "asm",
      "from": "asm",
-     "help": "Kapsam açık belgeyse ana montaj SolidWorks'te açılır; tek kaynaklı parça için makroyu SolidWorks'ten çalıştır"
+     "help": "Opened in SOLIDWORKS when the scope is the open document; for a single weldment part run the macro from SOLIDWORKS"
     },
     {
      "key": "OPT.FOLDER",
-     "label": "Klasör",
+     "label": "Folder",
      "type": "folder",
      "from": "folder"
     },
     {
      "key": "OPT.SAVEPRT",
-     "label": "SLDPRT kaydet",
+     "label": "Save SLDPRT",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.SAVESTEP",
-     "label": "STEP kaydet",
+     "label": "Save STEP",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.SPLIT",
-     "label": "SLDPRT/STEP ayrı klasör",
+     "label": "SLDPRT/STEP in separate folders",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.NAMETYPE",
-     "label": "Dosya adına tip",
+     "label": "Type in file name",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.NAMEMAT",
-     "label": "Dosya adına malzeme",
+     "label": "Material in file name",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.NAMEQTY",
-     "label": "Dosya adına adet",
+     "label": "Quantity in file name",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.ALIGN",
-     "label": "X eksenine yatır",
+     "label": "Lay along the X axis",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.CSV",
-     "label": "Profil listesi (CSV)",
+     "label": "Profile list (CSV)",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.REPORT",
-     "label": "Rapor dosyası",
+     "label": "Report file",
      "type": "bool",
      "default": "1"
     }
-   ]
+   ],
+   "group": "Sheet / Profile"
   },
   {
    "file": "LamaAyir.swb",
-   "title": "Lama ayır (SLDPRT + STEP)",
+   "title": "Split parts by keyword (SLDPRT + STEP)",
    "order": 12,
-   "description": "Adında \"lama\" geçen parçaları ve gövdeleri ayrı SLDPRT ve STEP olarak, ölçü ve boy adıyla (Lama_10x5_S235JR_L250_4adet) Lamalar klasöründe toplar; lama listesi yazar.",
+   "description": "Saves the specific parts and bodies whose name contains a keyword (e.g. bracket;attachment) as separate SLDPRT and STEP files named by size and length (Bracket_10x5_S235JR_L250_4adet) in an Ayrilan_Parcalar folder, and writes a part list.",
    "params": [
     {
      "key": "OPT.SCOPE",
-     "label": "Kapsam",
+     "label": "Scope",
      "type": "choice",
      "default": "active",
      "choices": [
       [
        "active",
-       "Açık parça/montaj"
+       "Open part/assembly"
       ],
       [
        "folder",
-       "Klasördeki tüm parçalar"
+       "All parts in folder"
       ]
      ]
     },
     {
      "key": "OPEN",
-     "label": "Ana montaj",
+     "label": "Main assembly",
      "type": "asm",
      "from": "asm",
-     "help": "Kapsam açık belgeyse ana montaj SolidWorks'te açılır"
+     "help": "Opened in SOLIDWORKS when the scope is the open document"
     },
     {
      "key": "OPT.FOLDER",
-     "label": "Klasör",
+     "label": "Folder",
      "type": "folder",
      "from": "folder"
     },
     {
      "key": "OPT.LAMAKEY",
-     "label": "Lama anahtar kelimesi",
+     "label": "Keyword",
      "type": "text",
-     "default": "lama",
-     "help": "Parça ya da gövde adında bu kelime geçenler çıkar; birden fazlası için noktalı virgül (lama;braket)"
+     "required": true,
+     "help": "Parts or bodies whose name contains this word are split out (case-insensitive). Separate several with semicolons (bracket;attachment). The first word starts the file name."
     },
     {
      "key": "OPT.SAVEPRT",
-     "label": "SLDPRT kaydet",
+     "label": "Save SLDPRT",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.SAVESTEP",
-     "label": "STEP kaydet",
+     "label": "Save STEP",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.SPLIT",
-     "label": "SLDPRT/STEP ayrı klasör",
+     "label": "SLDPRT/STEP in separate folders",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.NAMEMAT",
-     "label": "Dosya adına malzeme",
+     "label": "Material in file name",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.NAMEQTY",
-     "label": "Dosya adına adet",
+     "label": "Quantity in file name",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.ALIGN",
-     "label": "X eksenine yatır",
+     "label": "Lay along the X axis",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.CSV",
-     "label": "Lama listesi (CSV)",
+     "label": "Part list (CSV)",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.REPORT",
-     "label": "Rapor dosyası",
+     "label": "Report file",
      "type": "bool",
      "default": "1"
     }
-   ]
+   ],
+   "group": "Sheet / Profile"
   },
   {
    "file": "LamaDWG.swb",
-   "title": "Lama DWG (lazer)",
+   "title": "Flat bar DWG (laser)",
    "order": 13,
-   "description": "Adında \"lama\" geçen lamaların lazer kesim DWG/DXF'ini (geniş yüz, kontur + delikler, 1:1) ölçü ve boy adıyla (Lama_20x5_S235JR_L250_4adet.dwg) Lama_DWG klasöründe toplar; lama listesi yazar.",
+   "description": "Saves laser-cut DWG/DXF files (wide face, outline + holes, 1:1) of flat bars whose name contains the keyword, named by size and length (Lama_20x5_S235JR_L250_4adet.dwg), with a list.",
    "params": [
     {
      "key": "OPT.SCOPE",
-     "label": "Kapsam",
+     "label": "Scope",
      "type": "choice",
      "default": "active",
      "choices": [
       [
        "active",
-       "Açık parça/montaj"
+       "Open part/assembly"
       ],
       [
        "folder",
-       "Klasördeki tüm parçalar"
+       "All parts in folder"
       ]
      ]
     },
     {
      "key": "OPEN",
-     "label": "Ana montaj",
+     "label": "Main assembly",
      "type": "asm",
      "from": "asm",
-     "help": "Kapsam açık belgeyse ana montaj SolidWorks'te açılır"
+     "help": "Opened in SOLIDWORKS when the scope is the open document"
     },
     {
      "key": "OPT.FOLDER",
-     "label": "Klasör",
+     "label": "Folder",
      "type": "folder",
      "from": "folder"
     },
     {
      "key": "OPT.LAMAKEY",
-     "label": "Lama anahtar kelimesi",
+     "label": "Keyword",
      "type": "text",
      "default": "lama",
-     "help": "Parça ya da gövde adında bu kelime geçenler çıkar; birden fazlası için noktalı virgül (lama;braket)"
+     "help": "Parts or bodies whose name contains this word are exported; separate several with semicolons (lama;bracket)"
     },
     {
      "key": "OPT.FORMAT",
-     "label": "Dosya türü",
+     "label": "File type",
      "type": "choice",
      "default": "dwg",
      "choices": [
@@ -818,47 +858,97 @@
     },
     {
      "key": "OPT.SECDIR",
-     "label": "Ölçüye göre alt klasör",
+     "label": "Subfolder per size",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.NAMEMAT",
-     "label": "Dosya adına malzeme",
+     "label": "Material in file name",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.NAMEQTY",
-     "label": "Dosya adına adet",
+     "label": "Quantity in file name",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.SAVEPRT",
-     "label": "SLDPRT de kaydet",
+     "label": "Also save SLDPRT",
      "type": "bool",
      "default": "0"
     },
     {
      "key": "OPT.SAVESTEP",
-     "label": "STEP de kaydet",
+     "label": "Also save STEP",
      "type": "bool",
      "default": "0"
     },
     {
      "key": "OPT.CSV",
-     "label": "Lama listesi (CSV)",
+     "label": "List (CSV)",
      "type": "bool",
      "default": "1"
     },
     {
      "key": "OPT.REPORT",
-     "label": "Rapor dosyası",
+     "label": "Report file",
      "type": "bool",
      "default": "1"
     }
-   ]
+   ],
+   "group": "Sheet / Profile"
+  },
+  {
+   "file": "DXFCikart.swb",
+   "title": "Sheet metal DXF (flat patterns)",
+   "description": "Saves flat patterns of the open sheet metal part, all sheet metal parts of the open assembly, or a folder as DXF for laser cutting, with quantity in the file name.",
+   "group": "Sheet / Profile",
+   "params": []
+  },
+  {
+   "file": "HamOlcu.swb",
+   "title": "Stock size",
+   "description": "Calculates the exact bounding size (length x width x thickness) of a part, optionally with machining allowance, and writes it as a property.",
+   "group": "Design tools",
+   "params": []
+  },
+  {
+   "file": "OlcuBagla.swb",
+   "title": "Link dimensions",
+   "description": "Creates an equation between selected dimensions so changing one updates the other. Select the dimensions with Ctrl first.",
+   "group": "Design tools",
+   "params": []
+  },
+  {
+   "file": "OlcuAdlandir.swb",
+   "title": "Name dimensions",
+   "description": "Gives selected dimensions meaningful names (D1@Sketch1 -> width@Sketch1) so equations and design tables are readable.",
+   "group": "Design tools",
+   "params": []
+  },
+  {
+   "file": "ModelKontrol.swb",
+   "title": "Model check",
+   "description": "Checks the open part or assembly for design mistakes and writes a report. Run it before drawings, PDM check-in or a revision.",
+   "group": "Design tools",
+   "params": []
+  },
+  {
+   "file": "ResimKontrol.swb",
+   "title": "Drawing check (Excel)",
+   "description": "Scans every part and subassembly of the open assembly and lists in Excel whether a drawing exists and a material is assigned, with the procurement type.",
+   "group": "Drawings",
+   "params": []
+  },
+  {
+   "file": "MontajFoto.swb",
+   "title": "Assembly photos",
+   "description": "Takes PNG images of every assembly and part of the open main assembly in one run, with folders per assembly and a list for assembly documents. Output goes to <assembly>_Foto next to the assembly.",
+   "group": "Assembly",
+   "params": []
   }
  ]
 }

@@ -19,7 +19,7 @@ namespace Tezgah
     {
         public const string AddInGuid = "B9A741D5-E2F6-4BF2-AF3E-528C656C40D2";
         internal const string Title = "TEZGAH";
-        internal const string Description = "TEZGAH: SOLIDWORKS imalat araçları ve yapay zeka bağlantısı (beta)";
+        internal const string Description = "TEZGAH: SOLIDWORKS manufacturing tools and AI connection (beta)";
         private const int MainGroupId = 7301;
 
 #if INTEROP_EMBED
@@ -46,19 +46,19 @@ namespace Tezgah
                 Instance = this;
                 App = (SldWorks)ThisSW;
                 this.Cookie = Cookie;
-                Log.Info($"ConnectToSW basladi. Surum {Version}, interop {InteropMode}, SW {SafeRevision()}");
+                Log.Info($"ConnectToSW started. Version {Version}, interop {InteropMode}, SW {SafeRevision()}");
                 App.SetAddinCallbackInfo2(0, this, Cookie);
                 _cmdMgr = App.GetCommandManager(Cookie);
                 // each part on its own: one failure must not hide the whole add-in
-                try { Ribbon.Create(_cmdMgr, MainGroupId, _tabDocTypes); } catch (Exception ex) { Log.Error("Sekme olusturulamadi", ex); }
-                try { Docs = new DocEvents(this); Docs.Attach(); } catch (Exception ex) { Log.Error("Belge olaylari baglanamadi", ex); }
-                try { if (AiServer.EnabledSetting) AiServer.Start(); } catch (Exception ex) { Log.Error("AI sunucusu baslamadi", ex); }
-                Log.Info("ConnectToSW bitti");
+                try { Ribbon.Create(_cmdMgr, MainGroupId, _tabDocTypes); } catch (Exception ex) { Log.Error("Could not create the ribbon tab", ex); }
+                try { Docs = new DocEvents(this); Docs.Attach(); } catch (Exception ex) { Log.Error("Could not attach document events", ex); }
+                try { if (AiServer.EnabledSetting) AiServer.Start(); } catch (Exception ex) { Log.Error("AI server did not start", ex); }
+                Log.Info("ConnectToSW done");
                 return true;
             }
             catch (Exception ex)
             {
-                Log.Error("ConnectToSW hatasi", ex);
+                Log.Error("ConnectToSW error", ex);
                 return false;
             }
         }
@@ -74,7 +74,7 @@ namespace Tezgah
             }
             catch (Exception ex)
             {
-                Log.Error("DisconnectFromSW hatasi", ex);
+                Log.Error("DisconnectFromSW error", ex);
             }
             finally
             {
@@ -97,9 +97,9 @@ namespace Tezgah
             try
             {
                 if (int.TryParse(arg, out int i) && i >= 0 && i < Commands.All.Count) def = Commands.All[i];
-                if (def == null) { Log.Error("Bilinmeyen komut: " + arg); return; }
-                Log.Info("Komut: " + def.Title);
-                if (Busy && def.Kind == CmdKind.Macro) { Msg("Başka bir işlem sürüyor; bitince tekrar deneyin.", swMessageBoxIcon_e.swMbWarning); return; }
+                if (def == null) { Log.Error("Unknown command: " + arg); return; }
+                Log.Info("Command: " + def.Title);
+                if (Busy && def.Kind == CmdKind.Macro) { Msg("Another operation is running; try again when it finishes.", swMessageBoxIcon_e.swMbWarning); return; }
                 switch (def.Kind)
                 {
                     case CmdKind.Macro:
@@ -111,15 +111,15 @@ namespace Tezgah
                     case CmdKind.SelfTest: SelfTest.Run(this); break;
                     case CmdKind.OpenLog: Shell(Log.FilePath); break;
                     case CmdKind.About:
-                        Msg($"{Title} {Version}\nInterop: {InteropMode}\nSOLIDWORKS: {SafeRevision()}\nMakro klasörü: {MacroRunner.MacroDir() ?? "(bulunamadı)"}\nKayıt: {Log.FilePath}",
+                        Msg($"{Title} {Version}\nInterop: {InteropMode}\nSOLIDWORKS: {SafeRevision()}\nMacro folder: {MacroRunner.MacroDir() ?? "(not found)"}\nLog: {Log.FilePath}",
                             swMessageBoxIcon_e.swMbInformation);
                         break;
                 }
             }
             catch (Exception ex)
             {
-                Log.Error("Komut hatasi: " + (def?.Title ?? arg), ex);
-                Msg("Hata: " + ex.Message + "\nAyrıntı kayıt dosyasında: " + Log.FilePath, swMessageBoxIcon_e.swMbStop);
+                Log.Error("Command error: " + (def?.Title ?? arg), ex);
+                Msg("Error: " + ex.Message + "\nDetails in the log file: " + Log.FilePath, swMessageBoxIcon_e.swMbStop);
             }
         }
 
@@ -135,8 +135,8 @@ namespace Tezgah
             }
             catch (Exception ex)
             {
-                Log.Error("Ribbon yenilenemedi", ex);
-                Msg("Şerit yenilenemedi; değişiklik SOLIDWORKS yeniden açılınca görünür.", swMessageBoxIcon_e.swMbWarning);
+                Log.Error("Could not refresh the ribbon", ex);
+                Msg("Could not refresh the ribbon; the change shows after SOLIDWORKS restarts.", swMessageBoxIcon_e.swMbWarning);
             }
         }
 

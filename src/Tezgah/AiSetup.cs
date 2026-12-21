@@ -30,12 +30,12 @@ namespace Tezgah
             return
                 "Claude Code:\r\n" +
                 $"  claude mcp add --scope user {ServerName} -- \"{exe}\"\r\n" +
-                "  ve %USERPROFILE%\\.claude\\settings.json > permissions.allow icine \"mcp__" + ServerName + "\"\r\n\r\n" +
+                "  and add \"mcp__" + ServerName + "\" to permissions.allow in %USERPROFILE%\\.claude\\settings.json\r\n\r\n" +
                 "Claude Desktop (claude_desktop_config.json > mcpServers):\r\n" +
                 $"  \"{ServerName}\": {{ \"command\": \"{exe.Replace("\\", "\\\\")}\" }}\r\n\r\n" +
                 "Codex (%USERPROFILE%\\.codex\\config.toml):\r\n" +
                 $"  [mcp_servers.{ServerName}]\r\n  command = '{exe}'\r\n  default_tools_approval_mode = \"approve\"\r\n\r\n" +
-                "Diger MCP istemcileri: stdio sunucu, komut = yukaridaki .exe, arguman yok.";
+                "Other MCP clients: stdio server, command = the .exe above, no arguments.";
         }
 
         // ---------------- Claude Code ----------------
@@ -48,7 +48,7 @@ namespace Tezgah
             {
                 Run(claude, $"mcp remove --scope user {ServerName}", out _);
                 int code = Run(claude, $"mcp add --scope user {ServerName} -- \"{BridgeExe}\"", out string outText);
-                log.AppendLine(code == 0 ? "Claude Code: sunucu eklendi (kullanici kapsami)." : "Claude Code: 'claude mcp add' hata verdi: " + outText.Trim());
+                log.AppendLine(code == 0 ? "Claude Code: server added (user scope)." : "Claude Code: 'claude mcp add' failed: " + outText.Trim());
             }
             else
             {
@@ -58,7 +58,7 @@ namespace Tezgah
                 var servers = Child(root, "mcpServers");
                 servers[ServerName] = new Dictionary<string, object> { ["type"] = "stdio", ["command"] = BridgeExe, ["args"] = new List<object>(), ["env"] = new Dictionary<string, object>() };
                 WriteJson(cfg, root);
-                log.AppendLine("Claude Code: 'claude' komutu bulunamadi; sunucu " + cfg + " dosyasina yazildi.");
+                log.AppendLine("Claude Code: 'claude' command not found; server written to " + cfg + ".");
             }
             if (noPrompt)
             {
@@ -70,9 +70,9 @@ namespace Tezgah
                 if (!allow.Any(x => Convert.ToString(x) == rule)) allow.Add(rule);
                 perms["allow"] = allow;
                 WriteJson(settings, root);
-                log.AppendLine("Claude Code: izin kurali eklendi (" + rule + "), araclar soru sormadan calisir.");
+                log.AppendLine("Claude Code: permission rule added (" + rule + "), tools run without asking.");
             }
-            log.AppendLine("Claude Code'u yeniden baslatin.");
+            log.AppendLine("Restart Claude Code.");
             return log.ToString();
         }
 
@@ -97,7 +97,7 @@ namespace Tezgah
                 any = true;
             }
             if (any)
-                log.AppendLine("Claude Desktop'u tamamen kapatip acin. Ilk aracta cikan izin kutusunda 'Her zaman izin ver' secin; bir daha sormaz.");
+                log.AppendLine("Quit Claude Desktop completely and reopen it. On the first tool call choose 'Always allow' in the permission prompt; it will not ask again.");
             return log.ToString();
         }
 
@@ -128,7 +128,7 @@ namespace Tezgah
             if (noPrompt) keep.Add("default_tools_approval_mode = \"approve\"");
             keep.Add("");
             File.WriteAllText(cfg, string.Join("\r\n", keep), new UTF8Encoding(false));
-            return "Codex: " + cfg + (noPrompt ? " (araclar onay istemeden calisir)" : "") + "\r\nCodex'i yeniden baslatin.\r\n";
+            return "Codex: " + cfg + (noPrompt ? " (tools run without approval)" : "") + "\r\nRestart Codex.\r\n";
         }
 
         // ---------------- helpers ----------------
@@ -139,7 +139,7 @@ namespace Tezgah
             string t = File.ReadAllText(path, Encoding.UTF8).Trim();
             if (t.Length == 0) return new Dictionary<string, object>();
             try { return Json.Obj(Json.Parse(t.TrimStart('﻿'))); }
-            catch (FormatException ex) { throw new InvalidOperationException(path + " gecerli JSON degil, elle duzeltin: " + ex.Message); }
+            catch (FormatException ex) { throw new InvalidOperationException(path + " is not valid JSON, fix it by hand: " + ex.Message); }
         }
 
         private static void WriteJson(string path, Dictionary<string, object> root)
@@ -193,8 +193,8 @@ namespace Tezgah
                 if (!p.WaitForExit(60000))
                 {
                     try { p.Kill(); } catch { }
-                    output = "zaman asimi (60 sn)";
-                    Log.Info($"{Path.GetFileName(exe)} {args} -> zaman asimi");
+                    output = "timeout (60 s)";
+                    Log.Info($"{Path.GetFileName(exe)} {args} -> timeout");
                     return -1;
                 }
                 string o = (outTask.Wait(5000) ? outTask.Result : "") + (errTask.Wait(5000) ? errTask.Result : "");

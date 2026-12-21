@@ -1,0 +1,252 @@
+' HamOlcu.swb
+' Parcanin dis olculerini (sinir kutusu: boy x en x kalinlik) hesaplar ve ozellik olarak yazar.
+' Talasli imalat / kesim icin ham malzeme olcusu, satin alma ve kesim listesi icin kullanilir.
+'   - Tam olcu: govdenin X, Y, Z yonlerindeki en uc noktalari (yaklasik kutu degil).
+'   - Olculer buyukten kucuge siralanir: 500 x 300 x 20
+'   - Istersen her olcuye isleme payi eklenir ve yukari yuvarlanir.
+'   - Yazilan ozellikler (adlar asagidaki AYARLAR'dan degistirilebilir):
+'       HamOlcu       = 500 x 300 x 20
+'       HamBoy / HamEn / HamKalinlik = ayri ayri sayilar
+'   - Birden fazla konfigurasyon varsa her biri kendi olcusuyle Configuration Properties'e,
+'     aktif konfigurasyonun olcusu Custom sekmesine yazilir.
+'   - Olculer MODELIN X-Y-Z eksenlerine gore alinir. Parca eksenlere egik modellenmisse
+'     kutu buyuk cikar.
+'   - Sac metal parcalar varsayilan olarak atlanir (acinim olcusu icin DXFCikart kullan).
+'   - Deger sabittir: parca degisirse makroyu tekrar calistir.
+' KULLANIM
+'   Acik bir parca varsa: Evet = sadece bu parca, Hayir = klasor sec (alt klasorler dahil).
+'   Pay sorulur (mm, her olcuye toplam olarak eklenir; ornek 5 -> her yandan 2,5).
+' PDM kasasinda dosyalar once check-out edilmeli, yoksa kaydedilemez.
+' Calistirma: Tools > Macro > Run > dosya turu *.swb > bu dosyayi sec.
+
+Option Explicit
+
+' ===== AYARLAR =====
+Const P_OLCU As String = "HamOlcu"
+Const WRITE_SEPARATE As Boolean = True      ' HamBoy / HamEn / HamKalinlik da yazilsin mi
+Const P_BOY As String = "HamBoy"
+Const P_EN As String = "HamEn"
+Const P_KAL As String = "HamKalinlik"
+Const ROUND_STEP_MM As Double = 1           ' payli olcu bu adima yukari yuvarlanir (0 = yuvarlama yok)
+Const SKIP_SHEETMETAL As Boolean = True
+Const SEP As String = " x "
+' ===================
+
+Const swDocPART As Long = 1
+Const swSolidBody As Long = 0
+Const swOpenDocOptions_Silent As Long = 1
+Const swSaveAsOptions_Silent As Long = 1
+Const swCustomInfoText As Long = 30
+Const swCustomPropertyReplaceValue As Long = 2
+Const TTL As String = "Ham Olcu"
+
+Dim swApp As Object
+Dim fso As Object
+Dim allow As Double
+Dim okList As String, failList As String, skipList As String
+Dim okCount As Long
+
+Sub main()
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+
+    Dim useActive As Boolean, folder As String, active As Object, ans As VbMsgBoxResult
+    Set active = swApp.ActiveDoc
+    If Not active Is Nothing Then
+        If active.GetType = swDocPART Then
+            ans = MsgBox("Acik parcanin ham olcusu yazilsin mi?" & vbCrLf & active.GetTitle & vbCrLf & vbCrLf & _
+                         "Evet = sadece bu parca" & vbCrLf & "Hayir = klasor sec", vbYesNoCancel, TTL)
+            If ans = vbCancel Then Exit Sub
+            useActive = (ans = vbYes)
+        End If
+    End If
+    If Not useActive Then
+        folder = InputBox("Klasor yolu (alt klasorler dahil):", TTL)
+        If folder = "" Then Exit Sub
+        If Not fso.FolderExists(folder) Then
+            MsgBox "Klasor bulunamadi: " & folder, vbExclamation, TTL
+            Exit Sub
+        End If
+    End If
+
+    Dim s As String
+    s = InputBox("Her olcuye eklenecek TOPLAM isleme payi (mm):" & vbCrLf & _
+                 "Ornek: 5 yazarsan 500 x 300 x 20 -> 505 x 305 x 25" & vbCrLf & _
+                 "Pay istemiyorsan 0 birak.", TTL, "0")
+    If s = "" Then Exit Sub
+    s = Replace(Trim(s), ",", ".")
+    allow = Val(s)
+
+    If useActive Then
+        ProcessDoc active, False
+    Else
+        ProcessFolder fso.GetFolder(folder)
+    End If
+
+    Dim msg As String
+    msg = okCount & " parcaya ham olcu yazildi."
+    If allow <> 0 Then msg = msg & "  (pay: " & allow & " mm)"
+    If okList <> "" Then msg = msg & vbCrLf & vbCrLf & Left(okList, 1500)
+    If skipList <> "" Then msg = msg & vbCrLf & "Atlanan:" & vbCrLf & Left(skipList, 600)
+    If failList <> "" Then msg = msg & vbCrLf & "Hata / kaydedilemeyen:" & vbCrLf & Left(failList, 800)
+    MsgBox msg, vbInformation, TTL
+End Sub
+
+Sub ProcessFolder(fld As Object)
+    Dim f As Object, sf As Object, doc As Object, errs As Long, warns As Long, wasOpen As Boolean
+    For Each f In fld.Files
+        If LCase(fso.GetExtensionName(f.Name)) = "sldprt" And Left(f.Name, 2) <> "~$" Then
+            wasOpen = Not (swApp.GetOpenDocumentByName(f.Path) Is Nothing)
+            Set doc = swApp.OpenDoc6(f.Path, swDocPART, swOpenDocOptions_Silent, "", errs, warns)
+            If doc Is Nothing Then
+                failList = failList & f.Name & " (acilamadi)" & vbCrLf
+            Else
+                ProcessDoc doc, Not wasOpen
+            End If
+        End If
+    Next
+    For Each sf In fld.SubFolders
+        ProcessFolder sf
+    Next
+End Sub
+
+Sub ProcessDoc(doc As Object, closeAfter As Boolean)
+    Dim fileName As String
+    fileName = fso.GetFileName(doc.GetPathName)
+    If fileName = "" Then fileName = doc.GetTitle
+
+    If SKIP_SHEETMETAL And IsSheetMetal(doc) Then
+        skipList = skipList & fileName & " (sac metal)" & vbCrLf
+        If closeAfter Then swApp.CloseDoc doc.GetTitle
+        Exit Sub
+    End If
+
+    Dim cfgs As Variant, activeCfg As String, i As Long, txt As String, txtActive As String
+    Dim L As Double, W As Double, T As Double, La As Double, Wa As Double, Ta As Double
+    activeCfg = doc.GetActiveConfiguration.Name
+    cfgs = doc.GetConfigurationNames
+
+    If IsArray(cfgs) Then
+        If UBound(cfgs) > 0 Then
+            ' Birden fazla konfigurasyon: her birini ayri hesapla
+            For i = 0 To UBound(cfgs)
+                If doc.ShowConfiguration2(CStr(cfgs(i))) Then
+                    If Measure(doc, L, W, T) Then
+                        WriteProps doc.Extension.CustomPropertyManager(CStr(cfgs(i))), L, W, T
+                        If LCase(cfgs(i)) = LCase(activeCfg) Then La = L: Wa = W: Ta = T
+                    End If
+                End If
+            Next
+            doc.ShowConfiguration2 activeCfg
+        End If
+    End If
+
+    If La = 0 Then
+        If Not Measure(doc, La, Wa, Ta) Then
+            failList = failList & fileName & " (kati govde yok)" & vbCrLf
+            If closeAfter Then swApp.CloseDoc doc.GetTitle
+            Exit Sub
+        End If
+    End If
+    WriteProps doc.Extension.CustomPropertyManager(""), La, Wa, Ta
+    txtActive = OlcuText(La, Wa, Ta)
+
+    Dim errs As Long, warns As Long
+    If doc.GetPathName = "" Then
+        okCount = okCount + 1
+        okList = okList & fileName & ": " & txtActive & " (kaydedilmedi, dosya hic kaydedilmemis)" & vbCrLf
+    ElseIf doc.Save3(swSaveAsOptions_Silent, errs, warns) Then
+        okCount = okCount + 1
+        okList = okList & fileName & ": " & txtActive & vbCrLf
+    Else
+        failList = failList & fileName & " (kaydedilemedi, check-out?)" & vbCrLf
+    End If
+    If closeAfter Then swApp.CloseDoc doc.GetTitle
+End Sub
+
+' Tum kati govdelerin X/Y/Z en uc noktalari -> buyukten kucuge L, W, T (mm, payli ve yuvarlanmis)
+Function Measure(doc As Object, L As Double, W As Double, T As Double) As Boolean
+    Measure = False
+    Dim bodies As Variant, b As Object, i As Long, k As Long
+    Dim mn(2) As Double, mx(2) As Double, x As Double, y As Double, z As Double, first As Boolean
+    Dim dirs(5, 2) As Double
+    dirs(0, 0) = 1: dirs(1, 0) = -1
+    dirs(2, 1) = 1: dirs(3, 1) = -1
+    dirs(4, 2) = 1: dirs(5, 2) = -1
+
+    bodies = doc.GetBodies2(swSolidBody, True)
+    If Not IsArray(bodies) Then Exit Function
+    first = True
+    For i = 0 To UBound(bodies)
+        Set b = bodies(i)
+        For k = 0 To 5
+            If b.GetExtremePoint(dirs(k, 0), dirs(k, 1), dirs(k, 2), x, y, z) Then
+                If first Then
+                    mn(0) = x: mx(0) = x: mn(1) = y: mx(1) = y: mn(2) = z: mx(2) = z
+                    first = False
+                Else
+                    If x < mn(0) Then mn(0) = x
+                    If x > mx(0) Then mx(0) = x
+                    If y < mn(1) Then mn(1) = y
+                    If y > mx(1) Then mx(1) = y
+                    If z < mn(2) Then mn(2) = z
+                    If z > mx(2) Then mx(2) = z
+                End If
+            End If
+        Next
+    Next
+    If first Then Exit Function
+
+    Dim v(2) As Double, tmp As Double, a As Long, c As Long
+    For a = 0 To 2
+        v(a) = Adjust((mx(a) - mn(a)) * 1000#)
+    Next
+    ' Buyukten kucuge sirala
+    For a = 0 To 1
+        For c = a + 1 To 2
+            If v(c) > v(a) Then tmp = v(a): v(a) = v(c): v(c) = tmp
+        Next
+    Next
+    L = v(0): W = v(1): T = v(2)
+    Measure = (L > 0)
+End Function
+
+Function Adjust(mm As Double) As Double
+    Dim r As Double
+    r = Round(mm, 3) + allow
+    If ROUND_STEP_MM > 0 And allow <> 0 Then
+        r = -Int(-Round(r / ROUND_STEP_MM, 6)) * ROUND_STEP_MM
+    End If
+    Adjust = Round(r, 2)
+End Function
+
+Function OlcuText(L As Double, W As Double, T As Double) As String
+    OlcuText = N2(L) & SEP & N2(W) & SEP & N2(T)
+End Function
+
+Function N2(v As Double) As String
+    N2 = Format(v, "0.##")
+    If Right(N2, 1) = "," Or Right(N2, 1) = "." Then N2 = Left(N2, Len(N2) - 1)
+End Function
+
+Sub WriteProps(cpm As Object, L As Double, W As Double, T As Double)
+    cpm.Add3 P_OLCU, swCustomInfoText, OlcuText(L, W, T), swCustomPropertyReplaceValue
+    If WRITE_SEPARATE Then
+        cpm.Add3 P_BOY, swCustomInfoText, N2(L), swCustomPropertyReplaceValue
+        cpm.Add3 P_EN, swCustomInfoText, N2(W), swCustomPropertyReplaceValue
+        cpm.Add3 P_KAL, swCustomInfoText, N2(T), swCustomPropertyReplaceValue
+    End If
+End Sub
+
+Function IsSheetMetal(doc As Object) As Boolean
+    Dim f As Object
+    IsSheetMetal = False
+    Set f = doc.FirstFeature
+    Do While Not f Is Nothing
+        If f.GetTypeName2 = "SheetMetal" Then
+            IsSheetMetal = True
+            Exit Function
+        End If
+        Set f = f.GetNextFeature
+    Loop
+End Function

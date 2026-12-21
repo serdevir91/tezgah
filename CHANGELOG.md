@@ -1,11 +1,20 @@
-# Değişiklikler
+# Changelog
+
+## 0.3.0-beta (2026-12-21)
+- English user interface: ribbon, settings window, messages, self-test report, AI tool descriptions, installer scripts, README. The macros' own messages are still Turkish.
+- "Lama ayır" is now **Split parts by keyword**: splits out the specific parts whose name contains a keyword (e.g. bracket;attachment). The first keyword starts the file name; output folder `Ayrilan_Parcalar`; the keyword is required.
+- **Batch properties** updated to the latest macro: procurement type detected from geometry (laser plate, bent sheet, profile, machined), keep manual "purchased" values, profile parts as purchased or welded, skip parts not used in the main assembly.
+- 7 more macros (open their own window): Sheet metal DXF, Stock size, Link dimensions, Name dimensions, Model check, Drawing check (Excel), Assembly photos.
+- New ribbon group "Design tools"; groups come from the catalog.
+- Fallback install (`kur_yedek.bat`) copies the SOLIDWORKS interop DLLs from the local SOLIDWORKS install; the package ships no Dassault files.
+- Clearer "package missing" message when the source-code zip or the zip itself is run.
 
 ## 0.2.0-beta (2026-12-20)
-- Yeni ad: TEZGAH.
-- Merkezi ayar penceresi: tüm makro ayarları tek yerde; düğmeler soru sormadan bu ayarlarla çalışır, sonuçlar tek mesajda.
-- Kendi .swp/.swb makrolarını şeride ekleme; ikonlar kendiliğinden çizilir, şerit anında yenilenir.
-- Yapay zeka: Claude Code / Claude Desktop / Codex'e tek tık bağlantı, "her zaman izin ver" kuralıyla. `run_macro` artık kayıtlı ayarlarla penceresiz çalışır ve sonucu döner; `list_macros` ayarları gösterir.
-- Öz-test: RunMacro2 modül adını deneme makrosuyla bulur.
+- New name: TEZGAH.
+- Central settings window: all macro settings in one place; buttons run with these settings without questions, results in one message.
+- Add your own .swp/.swb macros to the ribbon; icons are generated, the ribbon refreshes at once.
+- AI: one-click connection to Claude Code / Claude Desktop / Codex with an "always allow" rule. `run_macro` runs with the saved settings without a window and returns the result; `list_macros` shows the settings.
+- Self-test: finds the RunMacro2 module name with a test macro.
 
 ## 0.1.0 (2026-12-20)
-- İlk iskelet: şerit, 13 makro düğmesi, kayıt olayları, MCP köprüsü.
+- First skeleton: ribbon, 13 macro buttons, save events, MCP bridge.

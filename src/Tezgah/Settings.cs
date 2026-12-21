@@ -33,7 +33,7 @@ namespace Tezgah
             {
                 if (_root != null) return _root;
                 try { _root = File.Exists(FilePath) ? Json.Obj(Json.Parse(File.ReadAllText(FilePath, Encoding.UTF8))) : null; }
-                catch (Exception ex) { Log.Error("ayarlar.json okunamadi, varsayilanlar kullaniliyor", ex); }
+                catch (Exception ex) { Log.Error("Could not read ayarlar.json, using defaults", ex); }
                 return _root ?? (_root = new Dictionary<string, object>());
             }
         }

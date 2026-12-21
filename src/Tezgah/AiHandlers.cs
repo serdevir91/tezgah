@@ -34,7 +34,7 @@ namespace Tezgah
                 case "export_document": return Export(Resolve(app, a), a);
                 case "run_macro": return RunMacro(addIn, a);
                 case "run_vba": return RunVba(addIn, a);
-                default: throw new ToolError("Arac uygulanmadi: " + tool);
+                default: throw new ToolError("Tool not implemented: " + tool);
             }
         }
 
@@ -61,14 +61,14 @@ namespace Tezgah
             if (string.IsNullOrWhiteSpace(path))
             {
                 var active = (ModelDoc2)app.ActiveDoc;
-                if (active == null) throw new ToolError("Acik (etkin) belge yok. open_document ile bir dosya acin.");
+                if (active == null) throw new ToolError("No open (active) document. Open a file with open_document.");
                 return active;
             }
             foreach (ModelDoc2 d in Docs(app))
                 if (string.Equals(d.GetPathName(), path, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(d.GetTitle(), path, StringComparison.OrdinalIgnoreCase))
                     return d;
-            throw new ToolError("Bu belge acik degil: " + path + ". Once open_document kullanin.");
+            throw new ToolError("This document is not open: " + path + ". Use open_document first.");
         }
 
         private static Dictionary<string, object> Brief(ModelDoc2 d) => new Dictionary<string, object>
@@ -185,7 +185,7 @@ namespace Tezgah
 
         private static object Tree(ModelDoc2 d, Dictionary<string, object> a)
         {
-            if (d.GetType() != (int)swDocumentTypes_e.swDocASSEMBLY) throw new ToolError("Belge montaj degil: " + d.GetTitle());
+            if (d.GetType() != (int)swDocumentTypes_e.swDocASSEMBLY) throw new ToolError("Document is not an assembly: " + d.GetTitle());
             int maxDepth = (int)Json.Num(a, "max_depth", 3);
             int maxNodes = (int)Json.Num(a, "max_nodes", 2000);
             bool incSup = Json.Bool(a, "include_suppressed", false);
@@ -299,12 +299,12 @@ namespace Tezgah
         private static object Open(SldWorks app, Dictionary<string, object> a)
         {
             string path = Json.Str(a, "path", "");
-            if (!File.Exists(path)) throw new ToolError("Dosya yok: " + path);
+            if (!File.Exists(path)) throw new ToolError("File not found: " + path);
             string ext = Path.GetExtension(path).ToLowerInvariant();
             int type = ext == ".sldprt" ? (int)swDocumentTypes_e.swDocPART
                 : ext == ".sldasm" ? (int)swDocumentTypes_e.swDocASSEMBLY
                 : ext == ".slddrw" ? (int)swDocumentTypes_e.swDocDRAWING
-                : throw new ToolError("Desteklenmeyen uzanti: " + ext);
+                : throw new ToolError("Unsupported extension: " + ext);
             int opts = (int)swOpenDocOptions_e.swOpenDocOptions_Silent;
             if (Json.Bool(a, "read_only", true)) opts |= (int)swOpenDocOptions_e.swOpenDocOptions_ReadOnly;
             bool visible = Json.Bool(a, "visible", true);
@@ -313,7 +313,7 @@ namespace Tezgah
             ModelDoc2 d;
             try { d = (ModelDoc2)app.OpenDoc6(path, type, opts, "", ref err, ref warn); }
             finally { if (!visible) app.DocumentVisible(true, type); }
-            if (d == null) throw new ToolError($"Acilamadi: {path} (hata {err}, uyari {warn})");
+            if (d == null) throw new ToolError($"Could not open: {path} (error {err}, warning {warn})");
             Dictionary<string, object> r = Brief(d);
             r["warnings"] = warn;
             r["read_only"] = d.IsOpenedReadOnly();
@@ -325,10 +325,10 @@ namespace Tezgah
             string name = Json.Str(a, "name", "");
             string value = Json.Str(a, "value", "");
             string cfg = Json.Str(a, "configuration", "") ?? "";
-            if (name.Length == 0) throw new ToolError("name bos");
-            if (d.IsOpenedReadOnly()) throw new ToolError("Belge salt okunur acik: " + d.GetTitle());
+            if (name.Length == 0) throw new ToolError("name is empty");
+            if (d.IsOpenedReadOnly()) throw new ToolError("Document is open read-only: " + d.GetTitle());
             CustomPropertyManager cpm = d.Extension.CustomPropertyManager[cfg];
-            if (cpm == null) throw new ToolError("Konfigurasyon yok: " + cfg);
+            if (cpm == null) throw new ToolError("Configuration not found: " + cfg);
             int res = cpm.Add3(name, (int)swCustomInfoType_e.swCustomInfoText, value, (int)swCustomPropertyAddOption_e.swCustomPropertyReplaceValue);
             cpm.Get4(name, false, out string val, out string resolved);
             return new Dictionary<string, object>
@@ -343,19 +343,19 @@ namespace Tezgah
         {
             int err = 0, warn = 0;
             bool ok = d.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref err, ref warn);
-            if (!ok) throw new ToolError($"Kaydedilemedi: {d.GetTitle()} (hata {err}, uyari {warn})");
+            if (!ok) throw new ToolError($"Could not save: {d.GetTitle()} (error {err}, warning {warn})");
             return new Dictionary<string, object> { ["document"] = Brief(d), ["saved"] = true, ["warnings"] = warn };
         }
 
         private static object Export(ModelDoc2 d, Dictionary<string, object> a)
         {
             string outPath = Json.Str(a, "out_path", "");
-            if (string.IsNullOrWhiteSpace(outPath) || Path.GetExtension(outPath).Length < 2) throw new ToolError("out_path uzantili tam yol olmali");
+            if (string.IsNullOrWhiteSpace(outPath) || Path.GetExtension(outPath).Length < 2) throw new ToolError("out_path must be a full path with an extension");
             Directory.CreateDirectory(Path.GetDirectoryName(outPath));
             int err = 0, warn = 0;
             bool ok = d.Extension.SaveAs(outPath, (int)swSaveAsVersion_e.swSaveAsCurrentVersion,
                 (int)(swSaveAsOptions_e.swSaveAsOptions_Silent | swSaveAsOptions_e.swSaveAsOptions_Copy), null, ref err, ref warn);
-            if (!ok || !File.Exists(outPath)) throw new ToolError($"Disa aktarilamadi: {outPath} (hata {err}, uyari {warn}). Sac acinim DXF icin SacDWG makrosunu kullanin.");
+            if (!ok || !File.Exists(outPath)) throw new ToolError($"Could not export: {outPath} (error {err}, warning {warn}). For sheet-metal flat pattern DXF use the SacDWG macro.");
             return new Dictionary<string, object> { ["document"] = Brief(d), ["out_path"] = outPath, ["bytes"] = new FileInfo(outPath).Length, ["warnings"] = warn };
         }
 
@@ -364,16 +364,16 @@ namespace Tezgah
             string name = Json.Str(a, "macro", "");
             MacroDef m = Catalog.Load().FirstOrDefault(x => string.Equals(x.Key, name, StringComparison.OrdinalIgnoreCase)
                                                          || string.Equals(x.Stem, Path.GetFileNameWithoutExtension(name), StringComparison.OrdinalIgnoreCase));
-            if (m == null) throw new ToolError("Bilinmeyen makro: " + name + ". list_macros ile bakin.");
-            if (m.FullPath == null || !File.Exists(m.FullPath)) throw new ToolError("Makro dosyasi bulunamadi: " + m.File);
+            if (m == null) throw new ToolError("Unknown macro: " + name + ". See list_macros.");
+            if (m.FullPath == null || !File.Exists(m.FullPath)) throw new ToolError("Macro file not found: " + m.File);
             var overrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (a.TryGetValue("settings", out object so) && so is Dictionary<string, object> sd)
                 foreach (var kv in sd) overrides[kv.Key] = kv.Value is bool b ? (b ? "1" : "0") : Convert.ToString(kv.Value, System.Globalization.CultureInfo.InvariantCulture);
             MacroRunner.RunResult r = MacroRunner.Run(addIn, m, overrides);
-            if (r.Error != 0) throw new ToolError($"Makro calismadi: {m.Key} (RunMacro2 hata {r.Error})");
+            if (r.Error != 0) throw new ToolError($"Macro did not run: {m.Key} (RunMacro2 error {r.Error})");
             return new Dictionary<string, object>
             {
-                ["macro"] = m.Key, ["automatic"] = r.Automatic, ["status"] = r.Automatic ? r.Status : "kendi penceresiyle calisti",
+                ["macro"] = m.Key, ["automatic"] = r.Automatic, ["status"] = r.Automatic ? r.Status : "ran in its own window",
                 ["messages"] = r.Messages, ["report"] = r.Report,
                 ["settings_used"] = r.Automatic ? MacroRunner.Values(addIn, m, overrides) : null,
             };
@@ -382,7 +382,7 @@ namespace Tezgah
         private static object RunVba(AddIn addIn, Dictionary<string, object> a)
         {
             string code = Json.Str(a, "code", "");
-            if (code.Trim().Length == 0) throw new ToolError("code bos");
+            if (code.Trim().Length == 0) throw new ToolError("code is empty");
             string decl = Json.Str(a, "declarations", "");
             string dir = Path.Combine(Path.GetTempPath(), "Tezgah");
             Directory.CreateDirectory(dir);
@@ -394,14 +394,14 @@ namespace Tezgah
             string output = File.Exists(outPath) ? File.ReadAllText(outPath, Encoding.Default) : "";
             try { File.Delete(swb); File.Delete(outPath); } catch { }
             if (err != 0)
-                throw new ToolError($"VBA calismadi (RunMacro2 hata {err}). Derleme hatasi varsa SOLIDWORKS'te bir VBA hata penceresi acilmis olabilir; kullanicinin kapatmasi gerekir. Cikti: {output}");
+                throw new ToolError($"VBA did not run (RunMacro2 error {err}). On a compile error SOLIDWORKS may have opened a VBA error window; the user has to close it. Output: {output}");
             return new Dictionary<string, object> { ["output"] = output.TrimEnd('\r', '\n'), ["module"] = module };
         }
 
         internal static string VbaSource(string code, string decl, string outPath)
         {
             var sb = new StringBuilder();
-            sb.Append("' TEZGAH AI gecici makrosu - otomatik uretildi\r\n");
+            sb.Append("' TEZGAH AI temporary macro - generated automatically\r\n");
             sb.Append("Dim swApp As Object\r\nDim TEZGAH_OUT As String\r\n\r\n");
             sb.Append("Sub Out(ByVal s As Variant)\r\n    Dim f As Integer\r\n    f = FreeFile\r\n    Open TEZGAH_OUT For Append As #f\r\n    Print #f, CStr(s)\r\n    Close #f\r\nEnd Sub\r\n\r\n");
             if (!string.IsNullOrWhiteSpace(decl)) sb.Append(Crlf(decl)).Append("\r\n\r\n");
@@ -409,7 +409,7 @@ namespace Tezgah
             sb.Append("    TEZGAH_OUT = \"").Append(outPath.Replace("\"", "\"\"")).Append("\"\r\n");
             sb.Append("    On Error GoTo TEZGAH_ERR\r\n");
             sb.Append(Crlf(code)).Append("\r\n");
-            sb.Append("    Exit Sub\r\nTEZGAH_ERR:\r\n    Out \"HATA \" & Err.Number & \": \" & Err.Description\r\nEnd Sub\r\n");
+            sb.Append("    Exit Sub\r\nTEZGAH_ERR:\r\n    Out \"ERROR \" & Err.Number & \": \" & Err.Description\r\nEnd Sub\r\n");
             return sb.ToString();
         }
 

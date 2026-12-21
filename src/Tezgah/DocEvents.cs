@@ -6,7 +6,7 @@ using SolidWorks.Interop.swconst;
 namespace Tezgah
 {
     /// <summary>
-    /// Faz 0a: proves that application and document events fire inside SOLIDWORKS (incl. Ctrl+S hooks
+    /// Phase 0a: proves that application and document events fire inside SOLIDWORKS (incl. Ctrl+S hooks
     /// that the automatic part-code module will need later). For now every handler only logs and counts.
     /// </summary>
     internal sealed class DocEvents
@@ -29,7 +29,7 @@ namespace Tezgah
                 Hook(doc);
                 doc = (ModelDoc2)doc.GetNext();
             }
-            Log.Info($"Olaylar baglandi, acik belge: {_hooks.Count}");
+            Log.Info($"Events attached, open documents: {_hooks.Count}");
         }
 
         public void Detach()
@@ -63,7 +63,7 @@ namespace Tezgah
 
         private int OnFileOpenPost(string fileName)
         {
-            Safe("FileOpenPostNotify", () => Log.Info("Acildi: " + fileName));
+            Safe("FileOpenPostNotify", () => Log.Info("Opened: " + fileName));
             return 0;
         }
 
@@ -84,10 +84,10 @@ namespace Tezgah
         {
             _addIn.Count(evt);
             try { a(); }
-            catch (Exception ex) { Log.Error("Olay hatasi " + evt, ex); }
+            catch (Exception ex) { Log.Error("Event error " + evt, ex); }
         }
 
-        /// <summary>Per-document sinks. Return 0 = let SOLIDWORKS continue (never cancel in Faz 0a).</summary>
+        /// <summary>Per-document sinks. Return 0 = let SOLIDWORKS continue (never cancel in Phase 0a).</summary>
         internal sealed class DocHook
         {
             private readonly DocEvents _owner;
@@ -129,7 +129,7 @@ namespace Tezgah
                         d.DestroyNotify2 += OnDestroy;
                         break;
                 }
-                Log.Info($"Belge olaylari baglandi: {Name} (tip {_type})");
+                Log.Info($"Document events attached: {Name} (type {_type})");
             }
 
             public void Detach()
@@ -161,25 +161,25 @@ namespace Tezgah
                             break;
                     }
                 }
-                catch (Exception ex) { Log.Error("Olay ayirma hatasi", ex); }
+                catch (Exception ex) { Log.Error("Event detach error", ex); }
                 _owner.Unhook(this);
             }
 
             private int OnSave(string fileName)
             {
-                _owner.Safe("FileSaveNotify", () => Log.Info("Kaydet (Ctrl+S): " + fileName));
+                _owner.Safe("FileSaveNotify", () => Log.Info("Save (Ctrl+S): " + fileName));
                 return 0;
             }
 
             private int OnSaveAs(string fileName)
             {
-                _owner.Safe("FileSaveAsNotify2", () => Log.Info("Farkli kaydet: " + Name + " -> " + fileName));
+                _owner.Safe("FileSaveAsNotify2", () => Log.Info("Save as: " + Name + " -> " + fileName));
                 return 0;
             }
 
             private int OnSavePost(int saveType, string fileName)
             {
-                _owner.Safe("FileSavePostNotify", () => Log.Info($"Kaydedildi ({saveType}): {fileName}"));
+                _owner.Safe("FileSavePostNotify", () => Log.Info($"Saved ({saveType}): {fileName}"));
                 return 0;
             }
 
@@ -187,7 +187,7 @@ namespace Tezgah
             {
                 _owner.Safe("DestroyNotify2", () =>
                 {
-                    Log.Info($"Kapandi ({destroyType}): {Name}");
+                    Log.Info($"Closed ({destroyType}): {Name}");
                     if (destroyType == (int)swDestroyNotifyType_e.swDestroyNotifyDestroy) Detach();
                 });
                 return 0;

@@ -1,0 +1,416 @@
+' OlcuBagla.swb
+' Secili olculer arasina denklem (equation) kurar. Birini degistirince digeri kendiliginden degisir.
+'
+' KULLANIM
+'   1. Parca ya da montajda olculeri CTRL ile SIRAYLA sec:
+'        A = ilk secilen  -> degisecek (surulecek) olcu
+'        B, C, D ...      -> A'yi belirleyen olculer
+'   2. Makroyu calistir, menuden islemi sec.
+'
+' ISLEMLER
+'   1) Esit           A = B
+'   2) Ortala         A = (B - C) / 2      ornek: A=kenar-slot mesafesi, B=parca boyu, C=slot boyu
+'   3) Yarisi         A = B / 2
+'   4) Bol            A = B / n            ornek: esit aralikli delik adimi
+'   5) Carpan+ofset   A = B * k + c        ornek: A = B - 10, A = B * 0.5 + 3
+'   6) Topla / cikar  A = B + C  ya da  A = B - C
+'   7) Ozel formul    {B}, {C}, {D} ... yazarak istedigin formul. Ornek: ({B} - 2*{C}) / 3
+'   8) Global degisken: secili TUM olculer bir global degiskene baglanir (ornek "genislik").
+'                       Degisken yoksa ilk secili olcunun degeriyle olusturulur.
+'   9) Bagi kaldir    : secili olculerin denklemleri silinir, olcu yine elle degistirilebilir.
+'
+' Denklem zaten varsa sorar, onaylarsan yenisiyle degistirir.
+' Sonuc Tools > Equations (Araclar > Denklemler) penceresinde gorunur.
+' Montajda bir BILESENIN icindeki olculer icin parcayi acip makroyu orada calistir.
+' Calistirma: Tools > Macro > Run > dosya turu *.swb > bu dosyayi sec.
+
+Option Explicit
+
+Const swDocPART As Long = 1
+Const swDocASSEMBLY As Long = 2
+Const swSelDIMENSIONS As Long = 14
+Const swDimensionDriven As Long = 1
+Const TTL As String = "Olcu Bagla"
+
+Dim swApp As Object
+Dim doc As Object
+Dim eqMgr As Object
+
+Dim n As Long
+Dim dObj() As Object
+Dim dName() As String     ' denklemdeki ad: D1@Sketch1
+Dim dVal() As Double      ' belge biriminde deger
+
+Sub main()
+    Set swApp = Application.SldWorks
+    Set doc = swApp.ActiveDoc
+    If doc Is Nothing Then
+        MsgBox "Acik belge yok. Bir parca ya da montaj ac.", vbExclamation, TTL
+        Exit Sub
+    End If
+    If doc.GetType <> swDocPART And doc.GetType <> swDocASSEMBLY Then
+        MsgBox "Bu makro parca ve montajda calisir." & vbCrLf & _
+               "Teknik resimdeyken modeli acip olculeri orada sec.", vbExclamation, TTL
+        Exit Sub
+    End If
+
+    If Not ReadSelection() Then Exit Sub
+    Set eqMgr = doc.GetEquationMgr
+
+    ' --- Menu ---
+    Dim info As String, i As Long, letters As String
+    letters = "ABCDEFGH"
+    For i = 1 To n
+        If i > 8 Then Exit For
+        info = info & Mid(letters, i, 1) & " = " & dName(i) & "  (" & Fmt(dVal(i)) & ")" & vbCrLf
+    Next
+    If n > 8 Then info = info & "... toplam " & n & " olcu" & vbCrLf
+
+    Dim menu As String, s As String, op As Long
+    menu = "Secilen olculer (A degisecek):" & vbCrLf & info & vbCrLf & _
+           "1) Esit            A = B" & vbCrLf & _
+           "2) Ortala          A = (B - C) / 2" & vbCrLf & _
+           "3) Yarisi          A = B / 2" & vbCrLf & _
+           "4) Bol             A = B / n" & vbCrLf & _
+           "5) Carpan+ofset    A = B * k + c" & vbCrLf & _
+           "6) Topla / cikar   A = B + C  /  B - C" & vbCrLf & _
+           "7) Ozel formul" & vbCrLf & _
+           "8) Global degiskene bagla (tum secililer)" & vbCrLf & _
+           "9) Bagi kaldir (tum secililer)"
+    s = Trim(InputBox(menu, TTL, DefaultOp()))
+    If s = "" Then Exit Sub
+    If Not IsDigits(s) Then
+        MsgBox "1 ile 9 arasinda bir numara yaz.", vbExclamation, TTL
+        Exit Sub
+    End If
+    op = CLng(s)
+
+    Select Case op
+        Case 1: If Need(2) Then LinkA Q(2)
+        Case 2: If Need(3) Then LinkA "( " & Q(2) & " - " & Q(3) & " ) / 2"
+        Case 3: If Need(2) Then LinkA Q(2) & " / 2"
+        Case 4: If Need(2) Then DoDivide
+        Case 5: If Need(2) Then DoScale
+        Case 6: If Need(3) Then DoAddSub
+        Case 7: If Need(2) Then DoCustom
+        Case 8: DoGlobal
+        Case 9: DoRemove
+        Case Else
+            MsgBox "Gecersiz secim: " & s, vbExclamation, TTL
+    End Select
+End Sub
+
+' ================= Secim =================
+Function ReadSelection() As Boolean
+    ReadSelection = False
+    Dim selMgr As Object, cnt As Long, i As Long, dd As Object, d As Object, nm As String
+    Set selMgr = doc.SelectionManager
+    cnt = selMgr.GetSelectedObjectCount2(-1)
+    n = 0
+    ReDim dObj(1 To IIf(cnt < 1, 1, cnt))
+    ReDim dName(1 To IIf(cnt < 1, 1, cnt))
+    ReDim dVal(1 To IIf(cnt < 1, 1, cnt))
+    For i = 1 To cnt
+        If selMgr.GetSelectedObjectType3(i, -1) = swSelDIMENSIONS Then
+            Set dd = selMgr.GetSelectedObject6(i, -1)
+            Set d = Nothing
+            On Error Resume Next
+            Set d = dd.GetDimension2(0)
+            On Error GoTo 0
+            If Not d Is Nothing Then
+                nm = EqName(d)
+                If nm = "" Then
+                    MsgBox "Bu olcu bir bilesenin icinde: " & d.FullName & vbCrLf & _
+                           "Parcayi ayri acip makroyu orada calistir.", vbExclamation, TTL
+                    Exit Function
+                End If
+                n = n + 1
+                Set dObj(n) = d
+                dName(n) = nm
+                dVal(n) = d.Value
+            End If
+        End If
+    Next
+    If n = 0 Then
+        MsgBox "Olcu secilmedi." & vbCrLf & vbCrLf & _
+               "Olculeri CTRL ile SIRAYLA sec:" & vbCrLf & _
+               "  1. degisecek olcu (A)" & vbCrLf & _
+               "  2. onu belirleyen olcu(ler) (B, C ...)" & vbCrLf & vbCrLf & _
+               "Ipucu: Olculeri gormek icin ozellige cift tikla ya da sketch'i duzenle.", vbExclamation, TTL
+        Exit Function
+    End If
+    ' Ayni olcu iki kez secilmis mi?
+    Dim j As Long
+    For i = 1 To n - 1
+        For j = i + 1 To n
+            If LCase(dName(i)) = LCase(dName(j)) Then
+                MsgBox "Ayni olcu iki kez secilmis: " & dName(i), vbExclamation, TTL
+                Exit Function
+            End If
+        Next
+    Next
+    ReadSelection = True
+End Function
+
+' Dimension.FullName -> denklemde kullanilan ad.
+'   Parca : D1@Sketch1@Parca1.SLDPRT -> D1@Sketch1
+'   Montaj: D1@Mesafe1@Montaj1.SLDASM -> D1@Mesafe1
+'   Montajdaki bilesen olcusu (4 parcali ad) -> "" (desteklenmiyor)
+Function EqName(d As Object) As String
+    Dim p() As String
+    p = Split(d.FullName, "@")
+    If UBound(p) >= 3 And doc.GetType = swDocASSEMBLY Then
+        EqName = ""
+    ElseIf UBound(p) >= 1 Then
+        EqName = p(0) & "@" & p(1)
+    Else
+        EqName = d.Name
+    End If
+End Function
+
+Function Q(i As Long) As String
+    Q = """" & dName(i) & """"
+End Function
+
+Function DefaultOp() As String
+    If n = 1 Then
+        DefaultOp = "8"
+    ElseIf n = 2 Then
+        DefaultOp = "1"
+    Else
+        DefaultOp = "2"
+    End If
+End Function
+
+Function Need(k As Long) As Boolean
+    Need = (n >= k)
+    If Not Need Then
+        MsgBox "Bu islem icin en az " & k & " olcu secmelisin (simdi " & n & ")." & vbCrLf & _
+               "Ilk secilen degisecek olcu (A) olur.", vbExclamation, TTL
+    End If
+End Function
+
+' ================= Islemler =================
+Sub DoDivide()
+    Dim s As String
+    s = InputBox("A = B / n" & vbCrLf & vbCrLf & "n kac olsun?", TTL, "2")
+    If Trim(s) = "" Then Exit Sub
+    If Not CleanNum(s) Then Exit Sub
+    If Val(s) = 0 Then
+        MsgBox "Sifira bolunemez.", vbExclamation, TTL
+        Exit Sub
+    End If
+    LinkA Q(2) & " / " & s
+End Sub
+
+Sub DoScale()
+    Dim k As String, c As String, rhs As String
+    k = InputBox("A = B * k + c" & vbCrLf & vbCrLf & "k (carpan) kac olsun?" & vbCrLf & "Carpan yoksa 1 birak.", TTL, "1")
+    If Trim(k) = "" Then Exit Sub
+    If Not CleanNum(k) Then Exit Sub
+    c = InputBox("A = B * " & k & " + c" & vbCrLf & vbCrLf & "c (eklenecek deger, mm) kac olsun?" & vbCrLf & _
+                 "Cikarmak icin eksi yaz (ornek: -10). Yoksa 0 birak.", TTL, "0")
+    If Trim(c) = "" Then Exit Sub
+    If Not CleanNum(c) Then Exit Sub
+    rhs = Q(2)
+    If Val(k) <> 1 Then rhs = rhs & " * " & k
+    If Val(c) > 0 Then
+        rhs = rhs & " + " & c
+    ElseIf Val(c) < 0 Then
+        rhs = rhs & " - " & Mid(c, 2)
+    End If
+    LinkA rhs
+End Sub
+
+Sub DoAddSub()
+    Dim s As String
+    s = Trim(InputBox("1) A = B + C" & vbCrLf & "2) A = B - C", TTL, "1"))
+    If s = "1" Then
+        LinkA Q(2) & " + " & Q(3)
+    ElseIf s = "2" Then
+        LinkA Q(2) & " - " & Q(3)
+    End If
+End Sub
+
+Sub DoCustom()
+    Dim s As String, i As Long, letters As String, lst As String
+    letters = "BCDEFGH"
+    For i = 2 To n
+        If i > 8 Then Exit For
+        lst = lst & "{" & Mid(letters, i - 1, 1) & "} = " & dName(i) & "  (" & Fmt(dVal(i)) & ")" & vbCrLf
+    Next
+    s = InputBox("A = " & dName(1) & vbCrLf & vbCrLf & lst & vbCrLf & _
+                 "Formulu yaz. Ornekler:" & vbCrLf & _
+                 "  ({B} - 2*{C}) / 3" & vbCrLf & _
+                 "  {B} * 0.25 + 5" & vbCrLf & _
+                 "  int({B} / 50)", TTL, "{B}")
+    s = Trim(s)
+    If s = "" Then Exit Sub
+    For i = 2 To n
+        If i > 8 Then Exit For
+        s = Replace(s, "{" & Mid(letters, i - 1, 1) & "}", Q(i), , , vbTextCompare)
+        s = Replace(s, "{" & LCase(Mid(letters, i - 1, 1)) & "}", Q(i))
+    Next
+    If InStr(s, "{") > 0 Then
+        MsgBox "Formulde taninmayan {..} var: " & s, vbExclamation, TTL
+        Exit Sub
+    End If
+    LinkA s
+End Sub
+
+' A'yi verilen sag tarafa baglar
+Sub LinkA(rhs As String)
+    If dObj(1).DrivenState = swDimensionDriven Then
+        MsgBox dName(1) & " bir referans (gri / driven) olcu." & vbCrLf & _
+               "Denklemle surulemez. Normal (driving) bir olcu sec.", vbExclamation, TTL
+        Exit Sub
+    End If
+    Dim eq As String, oldVal As Double
+    eq = Q(1) & " = " & rhs
+    oldVal = dVal(1)
+    If Not SetEquation(Q(1), eq) Then Exit Sub
+    doc.EditRebuild3
+    doc.ClearSelection2 True
+    MsgBox "Denklem kuruldu:" & vbCrLf & vbCrLf & eq & vbCrLf & vbCrLf & _
+           dName(1) & ": " & Fmt(oldVal) & "  ->  " & Fmt(dObj(1).Value), vbInformation, TTL
+End Sub
+
+Sub DoGlobal()
+    Dim gName As String, i As Long, gIdx As Long, added As String, bad As String
+    gName = Trim(InputBox("Secili " & n & " olcu bir global degiskene baglanacak." & vbCrLf & vbCrLf & _
+                          "Degisken adi (ornek: genislik, boy, et_kalinligi):" & vbCrLf & _
+                          "Yoksa " & Fmt(dVal(1)) & " degeriyle olusturulur.", TTL, ""))
+    If gName = "" Then Exit Sub
+    gName = Replace(Replace(gName, """", ""), " ", "_")
+    If InStr(gName, "@") > 0 Then
+        MsgBox "Degisken adinda @ olamaz.", vbExclamation, TTL
+        Exit Sub
+    End If
+
+    gIdx = FindEq("""" & gName & """")
+    If gIdx < 0 Then
+        If eqMgr.Add2(-1, """" & gName & """ = " & NumStr(dVal(1)), True) < 0 Then
+            MsgBox "Global degisken olusturulamadi: " & gName, vbExclamation, TTL
+            Exit Sub
+        End If
+        added = "Yeni global degisken: " & gName & " = " & Fmt(dVal(1)) & vbCrLf & vbCrLf
+    End If
+
+    For i = 1 To n
+        If dObj(i).DrivenState = swDimensionDriven Then
+            bad = bad & dName(i) & " (referans olcu)" & vbCrLf
+        ElseIf Not SetEquation(Q(i), Q(i) & " = """ & gName & """") Then
+            bad = bad & dName(i) & vbCrLf
+        Else
+            added = added & dName(i) & " = """ & gName & """" & vbCrLf
+        End If
+    Next
+    doc.EditRebuild3
+    doc.ClearSelection2 True
+    Dim msg As String
+    msg = added
+    If bad <> "" Then msg = msg & vbCrLf & "Baglanamayan:" & vbCrLf & bad
+    msg = msg & vbCrLf & "Degeri Tools > Equations penceresinden " & gName & " satirini degistirerek ayarla."
+    MsgBox msg, vbInformation, TTL
+End Sub
+
+Sub DoRemove()
+    Dim i As Long, idx As Long, removed As String, none As String
+    For i = 1 To n
+        idx = FindEq(Q(i))
+        If idx >= 0 Then
+            eqMgr.Delete idx
+            removed = removed & dName(i) & vbCrLf
+        Else
+            none = none & dName(i) & vbCrLf
+        End If
+    Next
+    doc.EditRebuild3
+    doc.ClearSelection2 True
+    Dim msg As String
+    If removed <> "" Then msg = "Denklemi silinen:" & vbCrLf & removed Else msg = "Silinecek denklem yoktu." & vbCrLf
+    If none <> "" And removed <> "" Then msg = msg & vbCrLf & "Zaten denklemi olmayan:" & vbCrLf & none
+    MsgBox msg, vbInformation, TTL
+End Sub
+
+' ================= Denklem yardimcilari =================
+' leftQuoted ile baslayan denklem varsa sorup degistirir, yoksa ekler.
+Function SetEquation(leftQuoted As String, eq As String) As Boolean
+    SetEquation = False
+    Dim idx As Long, r As Long
+    idx = FindEq(leftQuoted)
+    If idx >= 0 Then
+        If MsgBox("Bu olcunun zaten denklemi var:" & vbCrLf & vbCrLf & eqMgr.Equation(idx) & vbCrLf & vbCrLf & _
+                  "Yenisiyle degistirilsin mi?" & vbCrLf & eq, vbYesNo + vbQuestion, TTL) = vbNo Then Exit Function
+        eqMgr.Delete idx
+        r = eqMgr.Add2(idx, eq, True)
+    Else
+        r = eqMgr.Add2(-1, eq, True)
+    End If
+    If r < 0 Then
+        MsgBox "Denklem eklenemedi:" & vbCrLf & eq & vbCrLf & vbCrLf & _
+               "Formulu ve olcu adlarini kontrol et (dongusel baglanti olabilir).", vbExclamation, TTL
+        Exit Function
+    End If
+    SetEquation = True
+End Function
+
+' Sol tarafi leftQuoted olan denklemin sirasi, yoksa -1
+Function FindEq(leftQuoted As String) As Long
+    Dim i As Long, e As String, p As Long
+    FindEq = -1
+    For i = 0 To eqMgr.GetCount - 1
+        e = eqMgr.Equation(i)
+        p = InStr(e, "=")
+        If p > 0 Then
+            If LCase(Trim(Left(e, p - 1))) = LCase(leftQuoted) Then
+                FindEq = i
+                Exit Function
+            End If
+        End If
+    Next
+End Function
+
+' ================= Sayi yardimcilari =================
+Function IsDigits(s As String) As Boolean
+    Dim i As Long
+    IsDigits = (Len(s) > 0)
+    For i = 1 To Len(s)
+        If Mid(s, i, 1) < "0" Or Mid(s, i, 1) > "9" Then IsDigits = False
+    Next
+End Function
+
+' Virgulu noktaya cevirir ve sayi mi diye bakar (denklemde ondalik ayirici noktadir).
+Function CleanNum(s As String) As Boolean
+    Dim i As Long, ch As String, dots As Long, digits As Long
+    s = Replace(Trim(s), ",", ".")
+    CleanNum = False
+    For i = 1 To Len(s)
+        ch = Mid(s, i, 1)
+        If ch = "." Then
+            dots = dots + 1
+        ElseIf ch = "-" And i = 1 Then
+        ElseIf ch >= "0" And ch <= "9" Then
+            digits = digits + 1
+        Else
+            MsgBox "Sayi degil: " & s, vbExclamation, TTL
+            Exit Function
+        End If
+    Next
+    If dots > 1 Or digits = 0 Then
+        MsgBox "Sayi degil: " & s, vbExclamation, TTL
+        Exit Function
+    End If
+    CleanNum = True
+End Function
+
+' Noktali ondalik (denklem icin)
+Function NumStr(v As Double) As String
+    NumStr = Trim(Str(Round(v, 6)))
+    If Left(NumStr, 1) = "." Then NumStr = "0" & NumStr
+    If Left(NumStr, 2) = "-." Then NumStr = "-0" & Mid(NumStr, 2)
+End Function
+
+Function Fmt(v As Double) As String
+    Fmt = Format(v, "0.###")
+End Function

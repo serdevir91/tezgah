@@ -10,10 +10,11 @@ namespace Tezgah
     internal sealed class ParamDef
     {
         public string Key, Label, Type, From, Default, Help;
+        public bool Required;        // empty value blocks a ribbon run (settings page opens)
         public List<KeyValuePair<string, string>> Choices = new List<KeyValuePair<string, string>>();
     }
 
-    /// <summary>One macro: built-in (macros\catalog.json) or added by the user (Ayarlar > Makro ekle).</summary>
+    /// <summary>One macro: built-in (macros\catalog.json) or added by the user (Settings > Add macros).</summary>
     internal sealed class MacroDef
     {
         public string File;          // built-in: file name in the macro folder; user: full path
@@ -30,19 +31,11 @@ namespace Tezgah
 
     internal static class Catalog
     {
-        public const string UserGroup = "Benim makrolarım";
+        public const string UserGroup = "My macros";
+        public const string OtherGroup = "Macros";
 
-        // Ribbon group for each built-in macro (catalog.json has no groups).
-        private static readonly Dictionary<string, string> Groups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["MalzemeAta.swb"] = "Özellik", ["TopluOzellik.swb"] = "Özellik",
-            ["SacDWG.swb"] = "Sac / Profil", ["ProfilAyir.swb"] = "Sac / Profil", ["LamaAyir.swb"] = "Sac / Profil",
-            ["LamaDWG.swb"] = "Sac / Profil", ["KaynakCentik.swb"] = "Sac / Profil",
-            ["OtomatikTeknikResim.swb"] = "Teknik Resim", ["OlcuEkle.swb"] = "Teknik Resim", ["TopluPDF.swb"] = "Teknik Resim",
-            ["OtomatikPatlatma.swb"] = "Montaj", ["PatlatmaResmi.swb"] = "Montaj", ["GorselAktar.swb"] = "Montaj",
-        };
-
-        public static readonly string[] BuiltInGroupOrder = { "Özellik", "Sac / Profil", "Teknik Resim", "Montaj", "Makrolar" };
+        // Ribbon group order; catalog.json gives each macro its "group".
+        public static readonly string[] BuiltInGroupOrder = { "Properties", "Sheet / Profile", "Drawings", "Assembly", "Design tools", OtherGroup };
 
         public static string UserFile => Path.Combine(Settings.Dir, "kullanici_makrolari.json");
 
@@ -50,9 +43,9 @@ namespace Tezgah
         {
             var all = new List<MacroDef>();
             try { all.AddRange(LoadBuiltIn()); }
-            catch (Exception ex) { Log.Error("catalog.json okunamadi", ex); }
+            catch (Exception ex) { Log.Error("catalog.json could not be read", ex); }
             try { all.AddRange(LoadUser()); }
-            catch (Exception ex) { Log.Error("Kullanici makrolari okunamadi", ex); }
+            catch (Exception ex) { Log.Error("User macros could not be read", ex); }
             return all;
         }
 
@@ -60,7 +53,7 @@ namespace Tezgah
         {
             string dir = MacroRunner.MacroDir();
             string p = dir == null ? null : Path.Combine(dir, "catalog.json");
-            if (p == null || !System.IO.File.Exists(p)) { Log.Error("catalog.json yok: " + (p ?? "(makro klasoru yok)")); yield break; }
+            if (p == null || !System.IO.File.Exists(p)) { Log.Error("catalog.json missing: " + (p ?? "(no macro folder)")); yield break; }
             var root = Json.Obj(Json.Parse(System.IO.File.ReadAllText(p, Encoding.UTF8)));
             if (!(root.TryGetValue("macros", out object list) && list is List<object> items)) yield break;
             foreach (object o in items)
@@ -73,7 +66,7 @@ namespace Tezgah
                     File = file,
                     Title = Json.Str(m, "title", Path.GetFileNameWithoutExtension(file)),
                     Description = Json.Str(m, "description", ""),
-                    Group = Groups.TryGetValue(file, out string g) ? g : "Makrolar",
+                    Group = string.IsNullOrWhiteSpace(Json.Str(m, "group", "")) ? OtherGroup : Json.Str(m, "group", ""),
                 };
                 if (m.TryGetValue("params", out object ps) && ps is List<object> plist)
                     foreach (object po in plist) def.Params.Add(ReadParam(Json.Obj(po)));
@@ -87,6 +80,7 @@ namespace Tezgah
             {
                 Key = Json.Str(p, "key", ""), Label = Json.Str(p, "label", ""), Type = Json.Str(p, "type", "text"),
                 From = Json.Str(p, "from", ""), Default = Json.Str(p, "default", ""), Help = Json.Str(p, "help", ""),
+                Required = p.TryGetValue("required", out object rq) && (rq is bool rb ? rb : string.Equals(Convert.ToString(rq), "true", StringComparison.OrdinalIgnoreCase)),
             };
             if (p.TryGetValue("choices", out object cs) && cs is List<object> cl)
                 foreach (object c in cl)

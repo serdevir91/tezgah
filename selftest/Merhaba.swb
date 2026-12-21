@@ -1,4 +1,4 @@
-' Merhaba.swb - TEZGAH eklentisi oz-test makrosu.
+' Merhaba.swb - TEZGAH add-in self-test macro.
 ' Yalnizca %TEMP%\Tezgah_merhaba.txt dosyasina "ok" yazar; baska hicbir sey yapmaz.
 ' Oz-test bu makroyu farkli modul adlariyla calistirip RunMacro2 icin dogru adi bulur.
 Option Explicit

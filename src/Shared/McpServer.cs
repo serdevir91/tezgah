@@ -83,7 +83,7 @@ namespace Tezgah.Shared
             int timeoutMs = (int)Math.Max(5, Math.Min(3600, Json.Num(args, "timeout_s", 120))) * 1000 + 5000;
             Dictionary<string, object> r = CallTool(name, args, timeoutMs);
             bool ok = Json.Bool(r, "ok", false);
-            if (!ok) return ToolText(Json.Str(r, "error", "Bilinmeyen hata"), true);
+            if (!ok) return ToolText(Json.Str(r, "error", "Unknown error"), true);
             r.TryGetValue("result", out object res);
             return ToolText(res is string s ? s : Json.Write(res), false);
         }

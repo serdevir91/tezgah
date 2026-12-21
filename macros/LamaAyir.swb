@@ -1,7 +1,8 @@
-' LamaAyir.swb
-' Adinda "lama" gecen parcalarin ve govdelerin (lama, yassi cubuk) her birini ayri SLDPRT ve STEP
-' olarak cikarir: her farkli lama olcusu ve boyu bir dosya takimi olur, Lamalar klasorunde toplanir.
-'   - Dosya adi otomatik: Lama + genislik x kalinlik + malzeme + boy + adet, ornek Lama_10x5_S235JR_L250_4adet.SLDPRT
+' LamaAyir.swb  (Parca ayir - anahtar kelimeyle)
+' Adinda anahtar kelime (ayar, ornek: braket;atasman;lama) gecen belirli parcalarin ve govdelerin her birini
+' ayri SLDPRT ve STEP olarak cikarir: her farkli olcu ve boy bir dosya takimi olur, Ayrilan_Parcalar klasorunde toplanir.
+'   - Dosya adi otomatik: ilk anahtar kelime + genislik x kalinlik + malzeme + boy + adet, ornek Braket_10x5_S235JR_L250_4adet.SLDPRT
+'   - Dosya adi eski lama makrosuyla uyumlu: anahtar kelime "lama" ise Lama_10x5_... olur.
 '   - Olcu ve boy govdenin geometrisinden okunur (en uzun kenar = boy, sonra genislik, kalinlik).
 '   - Ayni olcu + ayni boy + ayni delik/kesim (hacim) tek dosya olur, adet sayilir.
 '   - Lama, boyu X ekseni boyunca, ucu orijinde, genis yuzu yere bakacak sekilde yatirilir (istege bagli).
@@ -66,7 +67,7 @@ Dim appJob As Object
 Sub main()
     Set swApp = Application.SldWorks
     Set fso = CreateObject("Scripting.FileSystemObject")
-    MACRO_TITLE = TR("Lama ay{i}r (SLDPRT + STEP)")
+    MACRO_TITLE = TR("Par{c}a ay{i}r (anahtar kelime, SLDPRT + STEP)")
     AppInit "LamaAyir"
     errLog = ""
     On Error GoTo MainCrash
@@ -101,7 +102,7 @@ Sub main()
     If Not appAuto Then SaveSettings
     skipDirs = Split(OptTxt("SKIPDIRS"), ";")
     If OptTxt("LAMAKEY") = "" Then
-        AppMsg TR("Lama anahtar kelimesi bo{s}. Genel sekmesine bir kelime yaz ({o}rnek: lama)."), vbExclamation, MACRO_TITLE
+        AppMsg TR("Anahtar kelime bo{s}. Genel sekmesine ayr{i}lacak par{c}alar{i}n ad{i}nda ge{c}en bir kelime yaz ({o}rnek: braket;atasman)."), vbExclamation, MACRO_TITLE
         AppDone "error"
         Exit Sub
     End If
@@ -149,7 +150,7 @@ Sub main()
         baseDir = fso.GetParentFolderName(doc.GetPathName)
     End If
     outRoot = OptTxt("OUTDIR")
-    If outRoot = "" Then outRoot = fso.BuildPath(baseDir, "Lamalar")
+    If outRoot = "" Then outRoot = fso.BuildPath(baseDir, "Ayrilan_Parcalar")
     If OptOn("SPLIT") Then
         prtDir = fso.BuildPath(outRoot, "SLDPRT")
         stpDir = fso.BuildPath(outRoot, "STEP")
@@ -196,8 +197,8 @@ Sub main()
     If gOrder.Count = 0 Then
         Dim rp0 As String
         rp0 = WriteOut()
-        Iz "BITTI (lama yok)"
-        AppMsg TR("Ad{i}nda """) & OptTxt("LAMAKEY") & TR(""" ge{c}en par{c}a ya da g{o}vde bulunamad{i}. Ayr{i} lama par{c}alar{i} i{c}in makroyu montajda {c}al{i}{s}t{i}r.") & IIf(rp0 <> "", vbCrLf & vbCrLf & "Rapor: " & rp0, ""), vbExclamation, MACRO_TITLE
+        Iz "BITTI (parca yok)"
+        AppMsg TR("Ad{i}nda """) & OptTxt("LAMAKEY") & TR(""" ge{c}en par{c}a ya da g{o}vde bulunamad{i}. Anahtar kelimeyi ve kapsam{i} kontrol et.") & IIf(rp0 <> "", vbCrLf & vbCrLf & "Rapor: " & rp0, ""), vbExclamation, MACRO_TITLE
         AppDone "ok", rp0
         Exit Sub
     End If
@@ -207,13 +208,13 @@ Sub main()
     Dim rp As String, cs As String, msg As String
     If OptOn("CSV") Then cs = WriteCsv()
     rp = WriteOut()
-    msg = gOrder.Count & TR(" farkl{i} lama, toplam ") & nPcs & TR(" par{c}a.") & vbCrLf
+    msg = gOrder.Count & TR(" farkl{i} par{c}a, toplam ") & nPcs & TR(" par{c}a.") & vbCrLf
     msg = msg & nOk & TR(" dosya tak{i}m{i} kaydedildi.")
-    If nFail > 0 Then msg = msg & vbCrLf & nFail & TR(" lamada hata oldu (raporda).")
-    If others.Count > 0 Then msg = msg & vbCrLf & others.Count & TR(" g{o}vde lama de{g}il (atland{i}, raporda).")
-    If notWM.Count > 0 Then msg = msg & vbCrLf & notWM.Count & TR(" par{c}ada lama yok (atland{i}).")
+    If nFail > 0 Then msg = msg & vbCrLf & nFail & TR(" par{c}ada hata oldu (raporda).")
+    If others.Count > 0 Then msg = msg & vbCrLf & others.Count & TR(" g{o}vdede anahtar kelime yok (atland{i}, raporda).")
+    If notWM.Count > 0 Then msg = msg & vbCrLf & notWM.Count & TR(" par{c}ada anahtar kelime yok (atland{i}).")
     msg = msg & vbCrLf & vbCrLf & TR("Klas{o}r: ") & outRoot
-    If cs <> "" Then msg = msg & vbCrLf & TR("Lama listesi: ") & cs
+    If cs <> "" Then msg = msg & vbCrLf & TR("Par{c}a listesi: ") & cs
     If rp <> "" Then msg = msg & vbCrLf & "Rapor: " & rp
     Iz "BITTI"
     AppMsg msg, vbInformation, MACRO_TITLE
@@ -293,7 +294,7 @@ Sub InitDefaults()
     defs("FOLDER") = ""
     defs("SUBFOLDERS") = "1"
     defs("SKIPDIRS") = ""
-    defs("LAMAKEY") = "lama"
+    defs("LAMAKEY") = ""
     defs("OUTDIR") = ""
     defs("SPLIT") = "1"
     defs("SAVEPRT") = "1"
@@ -340,29 +341,29 @@ Function ShowSettings() As Integer
     AddLn s, "Txt $p 'FOLDER' 'Par{c}a klas{o}r{u}' 'Bu klas{o}rdeki par{c}alar i{s}lenir.' 'folder'"
     AddLn s, "Chk $p 'SUBFOLDERS' 'Alt klas{o}rleri de tara' ''"
     AddLn s, "Txt $p 'SKIPDIRS' 'Atlanacak klas{o}rler' 'Ad{i}nda bu kelimelerden biri ge{c}en alt klas{o}rler atlan{i}r. Noktal{i} virg{u}lle ay{i}r, {o}rnek: Eski;Yedek.'"
-    AddLn s, "Sec $p 'Lama'"
-    AddLn s, "Txt $p 'LAMAKEY' 'Lama anahtar kelimesi' 'Par{c}a ya da g{o}vde ad{i}nda bu kelime ge{c}en g{o}vdeler lama olarak {c}{i}kar (b{u}y{u}k/k{u}{c}{u}k harf fark etmez). Birden fazla kelime i{c}in noktal{i} virg{u}lle ay{i}r, {o}rnek: lama;braket.' '' 300"
+    AddLn s, "Sec $p 'Ayr{i}lacak par{c}alar'"
+    AddLn s, "Txt $p 'LAMAKEY' 'Anahtar kelime' 'Par{c}a ya da g{o}vde ad{i}nda bu kelime ge{c}en g{o}vdeler ayr{i} par{c}a olarak {c}{i}kar (b{u}y{u}k/k{u}{c}{u}k harf fark etmez). Birden fazla kelime i{c}in noktal{i} virg{u}lle ay{i}r, {o}rnek: braket;atasman. {I}lk kelime dosya ad{i}n{i}n ba{s}{i} olur.' '' 300"
 
     ' --- Sekme 2: Cikti ---
     AddLn s, "$p = NewTab '{C}{i}kt{i}'"
-    AddLn s, "Txt $p 'OUTDIR' '{C}{i}kt{i} klas{o}r{u} (bo{s} = Lamalar)' 'Bo{s} b{i}rak{i}l{i}rsa par{c}an{i}n ya da montaj{i}n yan{i}nda Lamalar klas{o}r{u} a{c}{i}l{i}r.' 'folder'"
+    AddLn s, "Txt $p 'OUTDIR' '{C}{i}kt{i} klas{o}r{u} (bo{s} = Ayrilan_Parcalar)' 'Bo{s} b{i}rak{i}l{i}rsa par{c}an{i}n ya da montaj{i}n yan{i}nda Ayrilan_Parcalar klas{o}r{u} a{c}{i}l{i}r.' 'folder'"
     AddLn s, "Chk $p 'SAVEPRT' 'SLDPRT kaydet' ''"
     AddLn s, "Chk $p 'SAVESTEP' 'STEP kaydet' 'STEP s{u}r{u}m{u} (AP203/AP214) SolidWorks Se{c}enekler > D{i}{s}a aktar ayar{i}ndan gelir.'"
-    AddLn s, "Chk $p 'SPLIT' 'SLDPRT ve STEP ayr{i} klas{o}rlere (Lamalar\SLDPRT, Lamalar\STEP)' 'Kapal{i}ysa ikisi ayn{i} klas{o}re yaz{i}l{i}r.'"
+    AddLn s, "Chk $p 'SPLIT' 'SLDPRT ve STEP ayr{i} klas{o}rlere (Ayrilan_Parcalar\SLDPRT, \STEP)' 'Kapal{i}ysa ikisi ayn{i} klas{o}re yaz{i}l{i}r.'"
     AddLn s, "Chk $p 'CLEAN' 'Ba{s}lamadan {o}nce eski SLDPRT/STEP dosyalar{i}n{i} sil' 'Sadece {c}{i}kt{i} klas{o}r{u}ndeki .SLDPRT, .STEP ve .STP dosyalar{i} silinir. Adet de{g}i{s}ince eski adl{i} dosyalar kalmas{i}n diye. {C}{i}kt{i} klas{o}r{u} model klas{o}r{u}nse a{c}ma.'"
     AddLn s, "Sec $p 'Dosya ad{i}'"
     AddLn s, "Desc $p '{O}l{c}{u} ve boy her zaman yaz{i}l{i}r: 10x5_L250. A{s}a{g}{i}dakiler eklenebilir.'"
-    AddLn s, "Chk $p 'NAMETYPE' 'Ba{s}a Lama yaz (Lama_10x5_L250)' ''"
-    AddLn s, "Chk $p 'NAMEMAT' 'Malzemeyi ekle (Lama_10x5_S235JR_L250)' 'Malzeme par{c}adaki g{o}vdeden okunur. Malzeme atanmam{i}{s}sa yaz{i}lmaz.'"
+    AddLn s, "Chk $p 'NAMETYPE' 'Ba{s}a anahtar kelimeyi yaz (Braket_10x5_L250)' ''"
+    AddLn s, "Chk $p 'NAMEMAT' 'Malzemeyi ekle (Braket_10x5_S235JR_L250)' 'Malzeme par{c}adaki g{o}vdeden okunur. Malzeme atanmam{i}{s}sa yaz{i}lmaz.'"
     AddLn s, "Chk $p 'NAMEQTY' 'Adedi ekle (..._L250_4adet)' 'Ayn{i} {o}l{c}{u}, ayn{i} boy ve ayn{i} delik/kesim olan lamalar tek dosya olur. Montaj modunda bile{s}en adetleri {c}arp{i}l{i}r.'"
     AddLn s, "Chk $p 'NAMENO' 'S{i}ra numaras{i} ekle (L01_...)' 'Liste {o}l{c}{u} ve boya g{o}re s{i}ralan{i}r.'"
     AddLn s, "Txt $p 'LENDEC' 'Boyda ondal{i}k hane' '0 = 250, 1 = 252.5. Sondaki s{i}f{i}rlar yaz{i}lmaz.' '' 60"
 
     ' --- Sekme 3: Diger ---
     AddLn s, "$p = NewTab 'Di{g}er'"
-    AddLn s, "Chk $p 'ALIGN' 'Lamay{i} X eksenine yat{i}r' '{C}{i}kan par{c}ada lama boyu X ekseni boyunca, ucu orijinde, geni{s} y{u}z{u} yere bakar. Kapal{i}ysa montajdaki konumunda kal{i}r. Boy her durumda geometriden {o}l{c}{u}l{u}r.'"
+    AddLn s, "Chk $p 'ALIGN' 'Par{c}ay{i} X eksenine yat{i}r' '{C}{i}kan par{c}ada en uzun kenar X ekseni boyunca, ucu orijinde, geni{s} y{u}z{u} yere bakar. Kapal{i}ysa montajdaki konumunda kal{i}r. Boy her durumda geometriden {o}l{c}{u}l{u}r.'"
     AddLn s, "Txt $p 'TEMPLATE' 'Par{c}a {s}ablonu (bo{s} = SolidWorks varsay{i}lan{i})' 'Yeni par{c}alar bu {s}ablonla a{c}{i}l{i}r (.prtdot).' 'Par{c}a {s}ablonu (*.prtdot)|*.prtdot'"
-    AddLn s, "Chk $p 'CSV' 'Lama listesi (Lama_listesi.csv)' 'Dosya, {o}l{c}{u}, boy, adet, malzeme listesi; Excel ile a{c}{i}l{i}r. Kesimhane i{c}in.'"
+    AddLn s, "Chk $p 'CSV' 'Par{c}a listesi (Parca_listesi.csv)' 'Dosya, {o}l{c}{u}, boy, adet, malzeme listesi; Excel ile a{c}{i}l{i}r. Kesimhane i{c}in.'"
     AddLn s, "Chk $p 'REPORT' 'Rapor dosyas{i} olu{s}tur' '{C}{i}kt{i} klas{o}r{u}ne LamaAyir_rapor.txt yaz{i}l{i}r. Hata olursa her zaman yaz{i}l{i}r.'"
 
     ' --- Dugmeler ---
@@ -861,8 +862,8 @@ Sub ProcessCfg(ByVal md As Object, ByVal p As String, ByVal cfg As String, ByVal
             lenSrc = ""
             If lenMM > 0 Then lenSrc = "geometri"
             If isL(i) Then
-                ' Lama: olcu geometriden (genislik x kalinlik), kesim listesi yok
-                typ = "Lama"
+                ' Anahtar kelimeli parca: olcu geometriden (genislik x kalinlik), kesim listesi yok
+                typ = KeyLabel()
                 sz = SecTxt(sw, st)
                 cl = 0
             Else
@@ -1118,9 +1119,20 @@ Function HasKey(ByVal nm As String) As Boolean
     Next
 End Function
 
+' Dosya adinin basi: ilk anahtar kelime, ilk harfi buyuk (lama -> Lama, braket -> Braket)
+Function KeyLabel() As String
+    Dim ks As Variant, i As Long, k As String
+    KeyLabel = "Parca"
+    ks = Split(OptTxt("LAMAKEY"), ";")
+    For i = 0 To UBound(ks)
+        k = SafeName(Replace(Trim(ks(i)), " ", "-"))
+        If k <> "" Then KeyLabel = UCase(Left(k, 1)) & Mid(k, 2): Exit Function
+    Next
+End Function
+
 ' Kesit metni: 10x5 (genislik x kalinlik)
 Function SecTxt(ByVal w As Double, ByVal t As Double) As String
-    If w <= 0 Or t <= 0 Then SecTxt = "lama": Exit Function
+    If w <= 0 Or t <= 0 Then SecTxt = "parca": Exit Function
     SecTxt = NumTxt(w) & "x" & NumTxt(t)
 End Function
 
@@ -1631,7 +1643,7 @@ Function WriteCsv() As String
         s = s & i & ";" & Csv(FileOf(k)) & ";" & Csv(inf(0)) & ";" & Csv(inf(1)) & ";" & Replace(LenTxt(inf(2)), ".", ",") & ";" & _
             gQty(k) & ";" & Csv(inf(3)) & ";" & Csv(inf(4)) & ";" & Csv(inf(5)) & ";" & Csv(inf(6)) & vbCrLf
     Next
-    p = fso.BuildPath(outRoot, "Lama_listesi.csv")
+    p = fso.BuildPath(outRoot, "Parca_listesi.csv")
     On Error Resume Next
     Set st = CreateObject("ADODB.Stream")
     st.Type = 2

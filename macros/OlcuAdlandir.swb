@@ -1,0 +1,84 @@
+' OlcuAdlandir.swb
+' Secili olculere anlamli ad verir: D1@Sketch1 -> genislik@Sketch1
+' Denklemler ve tasarim tablolari okunakli olur. Var olan denklemler SolidWorks
+' tarafindan yeni ada gore kendiliginden guncellenir.
+'
+' KULLANIM
+'   Olculeri sec (CTRL ile birden fazla), makroyu calistir. Her olcu icin ad sorulur.
+'   Bos birakirsan ya da Iptal dersen o olcu atlanir.
+'   Bosluklar alt cizgiye (_) cevrilir. @ ve " kullanilamaz.
+' Calistirma: Tools > Macro > Run > dosya turu *.swb > bu dosyayi sec.
+
+Option Explicit
+
+Const swSelDIMENSIONS As Long = 14
+Const TTL As String = "Olcu Adlandir"
+
+Sub main()
+    Dim swApp As Object, doc As Object, selMgr As Object
+    Set swApp = Application.SldWorks
+    Set doc = swApp.ActiveDoc
+    If doc Is Nothing Then
+        MsgBox "Acik belge yok.", vbExclamation, TTL
+        Exit Sub
+    End If
+
+    ' Secili olculeri once topla (ad degisince secim bozulabilir)
+    Dim cnt As Long, i As Long, k As Long, dd As Object, d As Object
+    Dim dims() As Object
+    Set selMgr = doc.SelectionManager
+    cnt = selMgr.GetSelectedObjectCount2(-1)
+    If cnt > 0 Then ReDim dims(1 To cnt)
+    For i = 1 To cnt
+        If selMgr.GetSelectedObjectType3(i, -1) = swSelDIMENSIONS Then
+            Set dd = selMgr.GetSelectedObject6(i, -1)
+            Set d = Nothing
+            On Error Resume Next
+            Set d = dd.GetDimension2(0)
+            On Error GoTo 0
+            If Not d Is Nothing Then
+                k = k + 1
+                Set dims(k) = d
+            End If
+        End If
+    Next
+    If k = 0 Then
+        MsgBox "Olcu secilmedi. Adlandirmak istedigin olculeri sec (CTRL ile birden fazla).", vbExclamation, TTL
+        Exit Sub
+    End If
+
+    Dim oldNm As String, newNm As String, owner As String, p() As String, done As String, bad As String
+    For i = 1 To k
+        Set d = dims(i)
+        p = Split(d.FullName, "@")
+        oldNm = d.Name
+        owner = ""
+        If UBound(p) >= 1 Then owner = p(1)
+        newNm = InputBox("Olcu " & i & " / " & k & vbCrLf & vbCrLf & _
+                         "Simdiki ad : " & oldNm & "@" & owner & vbCrLf & _
+                         "Deger      : " & Format(d.Value, "0.###") & vbCrLf & vbCrLf & _
+                         "Yeni ad (ornek: genislik, slot_boy, delik_cap):", TTL, oldNm)
+        newNm = Trim(newNm)
+        If newNm <> "" And newNm <> oldNm Then
+            newNm = Replace(Replace(newNm, " ", "_"), """", "")
+            If InStr(newNm, "@") > 0 Then
+                bad = bad & oldNm & " -> " & newNm & " (@ olamaz)" & vbCrLf
+            Else
+                On Error Resume Next
+                d.Name = newNm
+                On Error GoTo 0
+                If LCase(d.Name) = LCase(newNm) Then
+                    done = done & oldNm & "@" & owner & "  ->  " & d.Name & "@" & owner & vbCrLf
+                Else
+                    bad = bad & oldNm & " -> " & newNm & " (ayni ozellikte bu ad var olabilir)" & vbCrLf
+                End If
+            End If
+        End If
+    Next
+
+    doc.GraphicsRedraw2
+    Dim msg As String
+    If done <> "" Then msg = "Yeniden adlandirilan:" & vbCrLf & done Else msg = "Hicbir olcunun adi degismedi." & vbCrLf
+    If bad <> "" Then msg = msg & vbCrLf & "Degistirilemeyen:" & vbCrLf & bad
+    MsgBox msg, vbInformation, TTL
+End Sub

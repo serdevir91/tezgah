@@ -18,7 +18,7 @@ namespace Tezgah.Shared
             int i = 0;
             object v = ReadValue(s, ref i);
             SkipWs(s, ref i);
-            if (i != s.Length) throw new FormatException("JSON sonunda fazla karakter, konum " + i);
+            if (i != s.Length) throw new FormatException("JSON: extra characters at the end, position " + i);
             return v;
         }
 
@@ -75,7 +75,7 @@ namespace Tezgah.Shared
         private static object ReadValue(string s, ref int i)
         {
             SkipWs(s, ref i);
-            if (i >= s.Length) throw new FormatException("JSON beklenmedik son");
+            if (i >= s.Length) throw new FormatException("JSON: unexpected end");
             char c = s[i];
             switch (c)
             {
@@ -87,13 +87,13 @@ namespace Tezgah.Shared
                 case 'n': Expect(s, ref i, "null"); return null;
                 default:
                     if (c == '-' || (c >= '0' && c <= '9')) return ReadNumber(s, ref i);
-                    throw new FormatException("JSON gecersiz karakter '" + c + "' konum " + i);
+                    throw new FormatException("JSON: invalid character '" + c + "' at position " + i);
             }
         }
 
         private static void Expect(string s, ref int i, string word)
         {
-            if (string.CompareOrdinal(s, i, word, 0, word.Length) != 0) throw new FormatException("JSON '" + word + "' bekleniyordu, konum " + i);
+            if (string.CompareOrdinal(s, i, word, 0, word.Length) != 0) throw new FormatException("JSON: expected '" + word + "' at position " + i);
             i += word.Length;
         }
 
@@ -106,16 +106,16 @@ namespace Tezgah.Shared
             while (true)
             {
                 SkipWs(s, ref i);
-                if (i >= s.Length || s[i] != '"') throw new FormatException("JSON anahtar bekleniyordu, konum " + i);
+                if (i >= s.Length || s[i] != '"') throw new FormatException("JSON: expected a key at position " + i);
                 string key = ReadString(s, ref i);
                 SkipWs(s, ref i);
-                if (i >= s.Length || s[i] != ':') throw new FormatException("JSON ':' bekleniyordu, konum " + i);
+                if (i >= s.Length || s[i] != ':') throw new FormatException("JSON: expected ':' at position " + i);
                 i++;
                 d[key] = ReadValue(s, ref i);
                 SkipWs(s, ref i);
                 if (i < s.Length && s[i] == ',') { i++; continue; }
                 if (i < s.Length && s[i] == '}') { i++; return d; }
-                throw new FormatException("JSON ',' veya '}' bekleniyordu, konum " + i);
+                throw new FormatException("JSON: expected ',' or '}' at position " + i);
             }
         }
 
@@ -131,7 +131,7 @@ namespace Tezgah.Shared
                 SkipWs(s, ref i);
                 if (i < s.Length && s[i] == ',') { i++; continue; }
                 if (i < s.Length && s[i] == ']') { i++; return l; }
-                throw new FormatException("JSON ',' veya ']' bekleniyordu, konum " + i);
+                throw new FormatException("JSON: expected ',' or ']' at position " + i);
             }
         }
 
@@ -157,14 +157,14 @@ namespace Tezgah.Shared
                     case 'r': sb.Append('\r'); break;
                     case 't': sb.Append('\t'); break;
                     case 'u':
-                        if (i + 4 > s.Length) throw new FormatException("JSON kisa \\u kacisi");
+                        if (i + 4 > s.Length) throw new FormatException("JSON: short \\u escape");
                         sb.Append((char)int.Parse(s.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
                         i += 4;
                         break;
-                    default: throw new FormatException("JSON gecersiz kacis \\" + e);
+                    default: throw new FormatException("JSON: invalid escape \\" + e);
                 }
             }
-            throw new FormatException("JSON kapanmamis metin");
+            throw new FormatException("JSON: unterminated string");
         }
 
         private static double ReadNumber(string s, ref int i)

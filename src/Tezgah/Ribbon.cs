@@ -18,7 +18,7 @@ namespace Tezgah
             List<CmdDef> cmds = Commands.All;
             string[] cmdIcons = null, mainIcons = null;
             try { (cmdIcons, mainIcons) = Icons.Build(cmds, Commands.Groups); }
-            catch (Exception ex) { Log.Error("Simgeler cizilemedi, simgesiz devam", ex); }
+            catch (Exception ex) { Log.Error("Could not draw icons, continuing without icons", ex); }
 
             int err = 0;
             // ignorePreviousVersion = true: the command list can change at runtime (user macros), never reuse a cached layout.
@@ -34,7 +34,7 @@ namespace Tezgah
             g.HasToolbar = true;
             g.HasMenu = true;
             g.Activate();
-            Log.Info($"CommandGroup hazir: {cmds.Count} komut, err={err}");
+            Log.Info($"CommandGroup ready: {cmds.Count} commands, err={err}");
 
             foreach (swDocumentTypes_e dt in DocTypes)
             {
@@ -53,7 +53,7 @@ namespace Tezgah
                 }
                 tabDocTypes.Add(type);
             }
-            Log.Info("Ribbon sekmeleri hazir: " + string.Join(", ", Commands.Groups));
+            Log.Info("Ribbon tabs ready: " + string.Join(", ", Commands.Groups));
         }
 
         public static void Remove(ICommandManager cmdMgr, int groupId, List<int> tabDocTypes)

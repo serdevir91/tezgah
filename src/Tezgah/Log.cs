@@ -24,7 +24,7 @@ namespace Tezgah
         public static void Info(string msg) => Write("INFO", msg);
 
         public static void Error(string msg, Exception ex = null) =>
-            Write("HATA", ex == null ? msg : msg + " | " + ex.GetType().Name + ": " + ex.Message + Environment.NewLine + ex.StackTrace);
+            Write("ERROR", ex == null ? msg : msg + " | " + ex.GetType().Name + ": " + ex.Message + Environment.NewLine + ex.StackTrace);
 
         private static void Write(string level, string msg)
         {

@@ -21,7 +21,7 @@ namespace Tezgah
         internal const string JobFileName = "MontajEditor_is.txt";   // contract with macros\src\auto.vba
 
         // Module-name patterns for a text macro; "{0}" = file name without extension.
-        // The one that worked last (found by Oz-test with Merhaba.swb) is tried first.
+        // The one that worked last (found by the self-test with Merhaba.swb) is tried first.
         private static readonly string[] Patterns = { "{0}1", "", "{0}", "Module1" };
 
         internal sealed class RunResult
@@ -35,7 +35,7 @@ namespace Tezgah
 
         // ---------------- macro folder ----------------
 
-        /// <summary>Macro folder: Ayarlar choice, else the first parent folder holding macros\catalog.json.</summary>
+        /// <summary>Macro folder: Settings choice, else the first parent folder holding macros\catalog.json.</summary>
         public static string MacroDir()
         {
             string d = Settings.General("macro_dir", "");
@@ -64,14 +64,14 @@ namespace Tezgah
             string path = m.FullPath;
             if (path == null || !File.Exists(path))
             {
-                addIn.Msg($"Makro dosyası bulunamadı: {m.File}\nAyarlar > Genel > Makro klasörü ile klasörü seçin.", swMessageBoxIcon_e.swMbWarning);
+                addIn.Msg($"Macro file not found: {m.File}\nChoose the folder in Settings > General > Macro folder.", swMessageBoxIcon_e.swMbWarning);
                 SettingsForm.Open(addIn, SettingsForm.GeneralPage);
                 return;
             }
             List<string> missing = MissingValues(addIn, m);
             if (missing.Count > 0)
             {
-                addIn.Msg($"{m.Title}: şu ayarlar boş:\n- {string.Join("\n- ", missing)}\n\nAyarlar penceresi açılıyor.", swMessageBoxIcon_e.swMbWarning);
+                addIn.Msg($"{m.Title}: these settings are empty:\n- {string.Join("\n- ", missing)}\n\nOpening the Settings window.", swMessageBoxIcon_e.swMbWarning);
                 SettingsForm.Open(addIn, m.Key);
                 return;
             }
@@ -83,7 +83,7 @@ namespace Tezgah
         public static RunResult Run(AddIn addIn, MacroDef m, Dictionary<string, string> overrides)
         {
             var res = new RunResult();
-            string path = m.FullPath ?? throw new FileNotFoundException("Makro dosyasi yok: " + m.File);
+            string path = m.FullPath ?? throw new FileNotFoundException("Macro file not found: " + m.File);
             bool auto = m.Automatic && !UsesOwnWindow(m);
             string resultPath = null;
             if (auto)
@@ -112,8 +112,8 @@ namespace Tezgah
                     // the macro ran but never wrote a result: it did not pick up the job (old .swb without auto.vba,
                     // expired job, or it quit before AppInit)
                     res.Status = "sonuc_yok";
-                    res.Messages.Add("Makro otomatik moda girmedi (sonuç dosyası yazılmadı). Makro dosyası güncel mi? " +
-                                     "Ayarlar > makro sayfasında \"Kendi penceresiyle çalıştır\" ile deneyin.");
+                    res.Messages.Add("The macro did not enter automatic mode (no result file written). Is the macro file up to date? " +
+                                     "Try the \"Use this macro's own settings window\" option on its page in Settings.");
                 }
             }
             return res;
@@ -152,7 +152,7 @@ namespace Tezgah
                     case "template": return Settings.General("template", "");
                 }
             }
-            catch (Exception ex) { Log.Error("Etkin belgeden deger alinamadi", ex); }
+            catch (Exception ex) { Log.Error("Could not read a value from the active document", ex); }
             return "";
         }
 
@@ -166,7 +166,7 @@ namespace Tezgah
             foreach (ParamDef p in m.Params)
             {
                 if (v[p.Key].Length > 0) continue;
-                if (p.Type == "template" || p.Type == "material") miss.Add(p.Label);
+                if (p.Required || p.Type == "template" || p.Type == "material") miss.Add(p.Label);
                 // a folder is needed unless the macro works on the active document / main assembly
                 else if (p.Type == "folder" && p.From == "folder" && scope != "active") miss.Add(p.Label);
                 // GorselAktar quits silently without an assembly path (OPEN/OPT.ASM have other fallbacks)
@@ -187,7 +187,7 @@ namespace Tezgah
                     : path.EndsWith(".slddrw", StringComparison.OrdinalIgnoreCase) ? (int)swDocumentTypes_e.swDocDRAWING
                     : (int)swDocumentTypes_e.swDocPART;
                 doc = app.OpenDoc6(path, type, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref err, ref warn) as ModelDoc2;
-                Log.Info($"Acildi (makro icin): {path} err={err} warn={warn}");
+                Log.Info($"Opened (for macro): {path} err={err} warn={warn}");
             }
             if (doc != null) app.ActivateDoc3(doc.GetTitle(), false, (int)swRebuildOnActivation_e.swDontRebuildActiveDoc, ref err);
         }
@@ -209,7 +209,7 @@ namespace Tezgah
                 sb.Append(kv.Key).Append('=').Append(kv.Value).Append("\r\n");
             }
             File.WriteAllText(JobPath, sb.ToString(), Encoding.Unicode);   // UTF-16 LE with BOM, as OpenTextFile(-1) expects
-            Log.Info("Is dosyasi yazildi: " + macroName + " (" + values.Count + " deger)");
+            Log.Info("Job file written: " + macroName + " (" + values.Count + " values)");
         }
 
         private static void ReadResult(string path, RunResult r)
@@ -234,16 +234,16 @@ namespace Tezgah
         {
             if (r.Error != 0)
             {
-                addIn.Msg($"Makro çalıştırılamadı: {m.Title}\nHata kodu {r.Error} ({(swRunMacroError_e)r.Error})\nAraçlar > Makro > Çalıştır ile elle çalıştırabilirsiniz.", swMessageBoxIcon_e.swMbStop);
+                addIn.Msg($"Could not run the macro: {m.Title}\nError code {r.Error} ({(swRunMacroError_e)r.Error})\nYou can run it by hand with Tools > Macro > Run.", swMessageBoxIcon_e.swMbStop);
                 return;
             }
             if (!r.Automatic) return;   // the macro showed its own messages
             var sb = new StringBuilder();
-            sb.Append(m.Title).Append(": ").Append(r.Status.Length == 0 ? "bitti" : r.Status).Append('\n');
+            sb.Append(m.Title).Append(": ").Append(r.Status.Length == 0 ? "done" : r.Status).Append('\n');
             foreach (string msg in r.Messages) sb.Append('\n').Append(msg);
-            if (r.Report.Length > 0) sb.Append("\n\nRapor: ").Append(r.Report);
+            if (r.Report.Length > 0) sb.Append("\n\nReport: ").Append(r.Report);
             if (r.Status == "started")
-                sb.Append("\n\nMakro sonucu yazmadan bitti. Ayrıntı için Kayıt dosyasına bakın.");
+                sb.Append("\n\nThe macro finished without writing a result. See the Log file for details.");
             addIn.Msg(sb.ToString(), r.Status == "error" ? swMessageBoxIcon_e.swMbStop : swMessageBoxIcon_e.swMbInformation);
         }
 
@@ -257,7 +257,7 @@ namespace Tezgah
             if (string.IsNullOrWhiteSpace(proc)) proc = "main";
             // first run on this PC: find the module-name pattern with the harmless Merhaba probe before touching a real macro
             if (string.IsNullOrWhiteSpace(module) && RegGet("ModulePattern") == null)
-                try { SelfTest.ProbeModules(addIn, null); } catch (Exception ex) { Log.Error("Modul sondasi", ex); }
+                try { SelfTest.ProbeModules(addIn, null); } catch (Exception ex) { Log.Error("Module probe", ex); }
             IEnumerable<string> names = string.IsNullOrWhiteSpace(module) ? Candidates(stem) : new[] { module };
             int last = -1;
             foreach (string mod in names)
@@ -316,7 +316,7 @@ namespace Tezgah
             {
                 using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RegKey)) k.SetValue(name, value);
             }
-            catch (Exception ex) { Log.Error("Kayit defteri yazilamadi", ex); }
+            catch (Exception ex) { Log.Error("Could not write to the registry", ex); }
         }
     }
 }

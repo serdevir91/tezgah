@@ -1,0 +1,335 @@
+' DXFCikart.swb
+' Sac metal parcalarin acinimini (flat pattern) lazer kesim icin DXF olarak kaydeder.
+'   - Kaynak: acik sac parca, acik montajdaki TUM sac parcalar ya da bir klasor.
+'   - Montajda her parca + konfigurasyon bir kez cikarilir; dosya adina montajdaki adet yazilir
+'     (bastirilmis, BOM disi, zarf ve sanal bilesenler sayilmaz).
+'   - Dosya adi: <parca>_<konf>_<kalinlik>mm_<malzeme>_<adet>AD.dxf
+'     (tek konfigurasyonlu parcada konf, montaj disinda adet yazilmaz; sablon AYARLAR'da)
+'   - Kalinlik sac metal ozelliginden, malzeme parcaya atanmis malzemeden okunur.
+'   - Kivrim cizgileri (bend lines) de cikarilir; istemezsen SM_OPTIONS = 1 yap.
+' KULLANIM
+'   Acik sac parca ya da montaj varsa: Evet = onu kullan, Hayir = klasor sec.
+'   DXF klasoru sorulur (varsayilan: modelin yaninda DXF klasoru).
+' Calistirma: Tools > Macro > Run > dosya turu *.swb > bu dosyayi sec.
+
+Option Explicit
+
+' ===== AYARLAR =====
+' Kullanilabilir alanlar: {ad} {konf} {kalinlik} {malzeme} {adet}
+Const NAME_PATTERN As String = "{ad}_{konf}_{kalinlik}mm_{malzeme}_{adet}"
+' 1 = acinim geometrisi, 4 = kivrim cizgileri, 8 = sketch'ler, 2048 = sinir kutusu (topla)
+Const SM_OPTIONS As Long = 5
+Const ALL_CONFIGS_IN_FOLDER As Boolean = False   ' klasor modunda tum konfigurasyonlar mi, sadece aktif mi
+Const OVERWRITE As Boolean = True
+' ===================
+
+Const swDocPART As Long = 1
+Const swDocASSEMBLY As Long = 2
+Const swOpenDocOptions_Silent As Long = 1
+Const swExportToDWG_ExportSheetMetal As Long = 1
+Const TTL As String = "DXF Cikart"
+
+Dim swApp As Object
+Dim fso As Object
+Dim outDir As String
+Dim inAssembly As Boolean
+Dim okList As String, failList As String, skipCount As Long, okCount As Long
+
+Sub main()
+    Set swApp = Application.SldWorks
+    Set fso = CreateObject("Scripting.FileSystemObject")
+
+    Dim active As Object, mode As String, ans As VbMsgBoxResult, folder As String, baseDir As String
+    Set active = swApp.ActiveDoc
+    If Not active Is Nothing Then
+        If active.GetType = swDocASSEMBLY Or (active.GetType = swDocPART And IsSheetMetal(active)) Then
+            ans = MsgBox("Acik belgeden DXF cikarilsin mi?" & vbCrLf & active.GetTitle & vbCrLf & vbCrLf & _
+                         IIf(active.GetType = swDocASSEMBLY, "Montajdaki tum sac parcalar cikarilir.", "Bu sac parca cikarilir.") & vbCrLf & vbCrLf & _
+                         "Evet = acik belge" & vbCrLf & "Hayir = klasor sec", vbYesNoCancel, TTL)
+            If ans = vbCancel Then Exit Sub
+            If ans = vbYes Then mode = IIf(active.GetType = swDocASSEMBLY, "asm", "part")
+        End If
+    End If
+    If mode = "" Then
+        folder = InputBox("Sac parcalarin oldugu klasor (alt klasorler dahil):", TTL)
+        If folder = "" Then Exit Sub
+        If Not fso.FolderExists(folder) Then
+            MsgBox "Klasor bulunamadi: " & folder, vbExclamation, TTL
+            Exit Sub
+        End If
+        mode = "folder"
+        baseDir = folder
+    Else
+        If active.GetPathName = "" Then
+            MsgBox "Once belgeyi kaydet.", vbExclamation, TTL
+            Exit Sub
+        End If
+        baseDir = fso.GetParentFolderName(active.GetPathName)
+    End If
+
+    outDir = InputBox("DXF dosyalari hangi klasore kaydedilsin?", TTL, fso.BuildPath(baseDir, "DXF"))
+    If outDir = "" Then Exit Sub
+    If Not MakeFolder(outDir) Then
+        MsgBox "Klasor olusturulamadi: " & outDir, vbExclamation, TTL
+        Exit Sub
+    End If
+
+    Select Case mode
+        Case "part"
+            inAssembly = False
+            ExportDoc active, active.GetActiveConfiguration.Name, 0
+        Case "asm"
+            inAssembly = True
+            DoAssembly active
+            Dim aerr As Long
+            swApp.ActivateDoc3 active.GetTitle, False, 0, aerr
+        Case "folder"
+            inAssembly = False
+            DoFolder fso.GetFolder(folder)
+    End Select
+
+    Dim msg As String
+    msg = okCount & " DXF kaydedildi:" & vbCrLf & outDir & vbCrLf
+    If okList <> "" Then msg = msg & vbCrLf & Left(okList, 1500)
+    If skipCount > 0 Then msg = msg & vbCrLf & skipCount & " sac olmayan parca atlandi." & vbCrLf
+    If failList <> "" Then msg = msg & vbCrLf & "Cikarilamayan:" & vbCrLf & Left(failList, 800)
+    msg = msg & vbCrLf & "Klasor acilsin mi?"
+    If MsgBox(msg, vbYesNo + vbInformation, TTL) = vbYes Then
+        CreateObject("WScript.Shell").Run "explorer.exe """ & outDir & """", 1, False
+    End If
+End Sub
+
+' ================= Montaj =================
+Sub DoAssembly(asm As Object)
+    Dim comps As Variant, i As Long, c As Object, p As String, cfg As String, key As Variant
+    Dim qty As Object, cpath As Object, ccfg As Object
+    Set qty = CreateObject("Scripting.Dictionary")
+    Set cpath = CreateObject("Scripting.Dictionary")
+    Set ccfg = CreateObject("Scripting.Dictionary")
+
+    comps = asm.GetComponents(False)
+    If Not IsArray(comps) Then Exit Sub
+    For i = 0 To UBound(comps)
+        Set c = comps(i)
+        If CountsInBom(c) Then
+            p = c.GetPathName
+            If LCase(fso.GetExtensionName(p)) = "sldprt" Then
+                cfg = c.ReferencedConfiguration
+                key = LCase(p) & "|" & LCase(cfg)
+                If qty.Exists(key) Then
+                    qty(key) = qty(key) + 1
+                Else
+                    qty.Add key, 1
+                    cpath.Add key, p
+                    ccfg.Add key, cfg
+                End If
+            End If
+        End If
+    Next
+
+    Dim doc As Object, errs As Long, warns As Long, hadWindow As Boolean, d0 As Object
+    For Each key In qty.Keys
+        p = cpath(key)
+        Set d0 = swApp.GetOpenDocumentByName(p)
+        hadWindow = False
+        If Not d0 Is Nothing Then hadWindow = d0.Visible
+        Set doc = swApp.OpenDoc6(p, swDocPART, swOpenDocOptions_Silent, "", errs, warns)
+        If doc Is Nothing Then
+            failList = failList & fso.GetFileName(p) & " (acilamadi)" & vbCrLf
+        ElseIf Not IsSheetMetal(doc) Then
+            skipCount = skipCount + 1
+            If Not hadWindow Then swApp.CloseDoc doc.GetTitle
+        Else
+            ExportDoc doc, CStr(ccfg(key)), CLng(qty(key))
+            If Not hadWindow Then swApp.CloseDoc doc.GetTitle
+        End If
+    Next
+End Sub
+
+Function CountsInBom(c As Object) As Boolean
+    Dim p As Object, q As Object, depth As Long
+    CountsInBom = False
+    If Not CompOk(c, True) Then Exit Function
+    On Error Resume Next
+    Set p = Nothing
+    Set p = c.GetParent
+    On Error GoTo 0
+    Do While Not p Is Nothing And depth < 50
+        If Not CompOk(p, False) Then Exit Function
+        depth = depth + 1
+        Set q = Nothing
+        On Error Resume Next
+        Set q = p.GetParent
+        On Error GoTo 0
+        Set p = q
+    Loop
+    CountsInBom = True
+End Function
+
+Function CompOk(c As Object, self As Boolean) As Boolean
+    Dim b As Boolean
+    CompOk = False
+    On Error Resume Next
+    b = False: b = c.IsSuppressed
+    If b Then Exit Function
+    b = False: b = c.ExcludeFromBOM
+    If b Then Exit Function
+    If self Then
+        b = False: b = c.IsEnvelope
+        If b Then Exit Function
+        b = False: b = c.IsVirtual
+        If b Then Exit Function
+    End If
+    CompOk = True
+End Function
+
+' ================= Klasor =================
+Sub DoFolder(fld As Object)
+    Dim f As Object, sf As Object, doc As Object, errs As Long, warns As Long, wasOpen As Boolean
+    Dim cfgs As Variant, i As Long
+    For Each f In fld.Files
+        If LCase(fso.GetExtensionName(f.Name)) = "sldprt" And Left(f.Name, 2) <> "~$" Then
+            wasOpen = Not (swApp.GetOpenDocumentByName(f.Path) Is Nothing)
+            Set doc = swApp.OpenDoc6(f.Path, swDocPART, swOpenDocOptions_Silent, "", errs, warns)
+            If doc Is Nothing Then
+                failList = failList & f.Name & " (acilamadi)" & vbCrLf
+            ElseIf Not IsSheetMetal(doc) Then
+                skipCount = skipCount + 1
+            ElseIf ALL_CONFIGS_IN_FOLDER Then
+                cfgs = doc.GetConfigurationNames
+                For i = 0 To UBound(cfgs)
+                    If InStr(1, cfgs(i), "SM-FLAT-PATTERN", vbTextCompare) = 0 Then ExportDoc doc, CStr(cfgs(i)), 0
+                Next
+            Else
+                ExportDoc doc, doc.GetActiveConfiguration.Name, 0
+            End If
+            If Not doc Is Nothing And Not wasOpen Then swApp.CloseDoc doc.GetTitle
+        End If
+    Next
+    For Each sf In fld.SubFolders
+        If LCase(fso.BuildPath(sf.Path, "")) <> LCase(fso.BuildPath(outDir, "")) Then DoFolder sf
+    Next
+End Sub
+
+' ================= Cikarma =================
+Sub ExportDoc(doc As Object, cfg As String, qty As Long)
+    Dim errs As Long, prevCfg As String, fileName As String, outPath As String, ok As Boolean
+    fileName = fso.GetBaseName(doc.GetPathName)
+
+    swApp.ActivateDoc3 doc.GetTitle, False, 0, errs
+    prevCfg = doc.GetActiveConfiguration.Name
+    If LCase(cfg) <> LCase(prevCfg) Then doc.ShowConfiguration2 cfg
+
+    outPath = fso.BuildPath(outDir, MakeName(doc, fileName, cfg, qty) & ".dxf")
+    If fso.FileExists(outPath) Then
+        If OVERWRITE Then
+            On Error Resume Next
+            fso.DeleteFile outPath, True
+            On Error GoTo 0
+        Else
+            okList = okList & fso.GetFileName(outPath) & " (zaten vardi, atlandi)" & vbCrLf
+            GoTo Restore
+        End If
+    End If
+
+    Dim align(11) As Double, varAlign As Variant
+    align(3) = 1     ' X yonu
+    align(7) = 1     ' Y yonu
+    varAlign = align
+    ok = False
+    On Error Resume Next
+    ok = doc.ExportToDWG2(outPath, doc.GetPathName, swExportToDWG_ExportSheetMetal, True, varAlign, False, False, SM_OPTIONS, Null)
+    On Error GoTo 0
+    If ok And fso.FileExists(outPath) Then
+        okCount = okCount + 1
+        okList = okList & fso.GetFileName(outPath) & vbCrLf
+    Else
+        failList = failList & fileName & " [" & cfg & "]" & vbCrLf
+    End If
+
+Restore:
+    If LCase(cfg) <> LCase(prevCfg) Then doc.ShowConfiguration2 prevCfg
+End Sub
+
+Function MakeName(doc As Object, fileName As String, cfg As String, qty As Long) As String
+    Dim s As String, cfgs As Variant, cfgTxt As String, mat As String, db As String
+    cfgs = doc.GetConfigurationNames
+    cfgTxt = ""
+    If IsArray(cfgs) Then
+        If UBound(cfgs) > 0 Then cfgTxt = cfg
+    End If
+    db = ""
+    mat = ""
+    On Error Resume Next
+    mat = doc.GetMaterialPropertyName2(cfg, db)
+    On Error GoTo 0
+
+    Dim th As String
+    th = Thickness(doc)
+    s = NAME_PATTERN
+    If th = "" Then s = Replace(s, "{kalinlik}mm", "")
+    s = Replace(s, "{ad}", fileName)
+    s = Replace(s, "{konf}", cfgTxt)
+    s = Replace(s, "{kalinlik}", th)
+    s = Replace(s, "{malzeme}", mat)
+    If inAssembly And qty > 0 Then s = Replace(s, "{adet}", qty & "AD") Else s = Replace(s, "{adet}", "")
+    ' Bos alanlardan kalan fazla ayiricilari temizle
+    Do While InStr(s, "__") > 0
+        s = Replace(s, "__", "_")
+    Loop
+    Do While Right(s, 1) = "_" Or Right(s, 1) = "-" Or Right(s, 1) = " "
+        s = Left(s, Len(s) - 1)
+    Loop
+    MakeName = SafeName(s)
+End Function
+
+' Ilk sac metal ozelligindeki kalinlik, mm ("2" ya da "1,5"); okunamazsa ""
+Function Thickness(doc As Object) As String
+    Dim f As Object, smd As Object
+    Thickness = ""
+    Set f = doc.FirstFeature
+    Do While Not f Is Nothing
+        If f.GetTypeName2 = "SheetMetal" Then
+            On Error Resume Next
+            Set smd = f.GetDefinition
+            If Not smd Is Nothing Then Thickness = Format(Round(smd.Thickness * 1000#, 3), "0.###")
+            On Error GoTo 0
+            If Right(Thickness, 1) = "," Or Right(Thickness, 1) = "." Then Thickness = Left(Thickness, Len(Thickness) - 1)
+            Exit Function
+        End If
+        Set f = f.GetNextFeature
+    Loop
+End Function
+
+Function IsSheetMetal(doc As Object) As Boolean
+    Dim f As Object
+    IsSheetMetal = False
+    Set f = doc.FirstFeature
+    Do While Not f Is Nothing
+        If f.GetTypeName2 = "SheetMetal" Then
+            IsSheetMetal = True
+            Exit Function
+        End If
+        Set f = f.GetNextFeature
+    Loop
+End Function
+
+Function SafeName(s As String) As String
+    Dim bad As Variant, i As Long
+    bad = Array("\", "/", ":", "*", "?", """", "<", ">", "|")
+    For i = 0 To UBound(bad)
+        s = Replace(s, bad(i), "-")
+    Next
+    SafeName = Trim(s)
+End Function
+
+Function MakeFolder(p As String) As Boolean
+    On Error Resume Next
+    If Not fso.FolderExists(p) Then
+        Dim parent As String
+        parent = fso.GetParentFolderName(p)
+        If parent <> "" And Not fso.FolderExists(parent) Then MakeFolder parent
+        fso.CreateFolder p
+    End If
+    MakeFolder = fso.FolderExists(p)
+End Function
