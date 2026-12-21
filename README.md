@@ -7,17 +7,18 @@
 ## What it does
 
 - Adds a **TEZGAH** tab to SOLIDWORKS (parts, assemblies, drawings).
-- **20 manufacturing macros**, one click each:
+- **21 manufacturing macros**, one click each:
 
 | Group | Macros |
 |---|---|
 | Properties | Assign material, Batch properties (Material, Weight, procurement type detected from geometry, Quantity) |
 | Sheet / Profile | Sheet metal DWG (laser), Sheet metal DXF, Split profiles, Split parts by keyword, Flat bar DWG, Weld tabs and slots |
-| Drawings | Auto drawings, Add dimensions, Batch PDF, Drawing check (Excel) |
+| Drawings | Auto drawings, Add dimensions, Drawing check (Excel) |
+| Export | Batch PDF (drawings), Batch STEP (parts, assemblies, all components of the open assembly) |
 | Assembly | Auto explode (real disassembly order), Exploded drawing (BOM + balloons), Export images and BOM, Assembly photos |
 | Design tools | Stock size, Link dimensions, Name dimensions, Model check |
 
-- **Central settings window** (TEZGAH > Settings) holds every setting of every macro. 13 macros then run with these settings and ask no questions; results come back in one message. Empty folder and assembly fields are taken from the document open in SOLIDWORKS. The 7 newer macros (Sheet metal DXF, Design tools, Drawing check, Assembly photos) still open their own window.
+- **Central settings window** (TEZGAH > Settings) holds every setting of every macro. 14 macros then run with these settings and ask no questions; results come back in one message. Empty folder and assembly fields are taken from the document open in SOLIDWORKS. The 7 newer macros (Sheet metal DXF, Design tools, Drawing check, Assembly photos) still open their own window.
 - **Add your own macros** (Settings > Add / remove macros). Any `.swp` / `.swb` becomes a ribbon button in its own group, with a generated icon.
 - **AI connection (MCP).** Claude Code, Claude Desktop, Codex and other MCP clients can use SOLIDWORKS on this PC:
   - read document info, the assembly tree with quantities, properties, material, mass and bounding box;

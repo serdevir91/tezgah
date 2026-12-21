@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1-beta (2026-12-21)
+- New **Batch STEP** macro: parts and assemblies of a folder or the open document to STEP; optionally every component of the open assembly; up-to-date STEP files are skipped; output next to the model or in one folder. Runs with the central settings.
+- New ribbon group **Export**: Batch PDF and Batch STEP.
+
 ## 0.3.0-beta (2026-12-21)
 - English user interface: ribbon, settings window, messages, self-test report, AI tool descriptions, installer scripts, README. The macros' own messages are still Turkish.
 - "Lama ayır" is now **Split parts by keyword**: splits out the specific parts whose name contains a keyword (e.g. bracket;attachment). The first keyword starts the file name; output folder `Ayrilan_Parcalar`; the keyword is required.

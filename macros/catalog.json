@@ -363,6 +363,67 @@
    "group": "Drawings"
   },
   {
+   "file": "TopluSTEP.swb",
+   "title": "Batch STEP",
+   "order": 7.5,
+   "description": "Saves parts and assemblies as STEP (up-to-date STEP files are skipped); can also export every component of the open assembly separately.",
+   "params": [
+    {
+     "key": "SCOPE",
+     "label": "Scope",
+     "type": "choice",
+     "default": "folder",
+     "choices": [
+      [
+       "folder",
+       "Parts/assemblies in folder"
+      ],
+      [
+       "active",
+       "Open part/assembly"
+      ]
+     ]
+    },
+    {
+     "key": "FOLDER",
+     "label": "Folder",
+     "type": "folder",
+     "from": "folder"
+    },
+    {
+     "key": "OUT",
+     "label": "Output folder",
+     "type": "folder",
+     "help": "Empty = each STEP next to its model"
+    },
+    {
+     "key": "PARTS",
+     "label": "Parts",
+     "type": "bool",
+     "default": "1"
+    },
+    {
+     "key": "ASMS",
+     "label": "Assemblies",
+     "type": "bool",
+     "default": "1"
+    },
+    {
+     "key": "COMPONENTS",
+     "label": "Also every component of the open assembly",
+     "type": "bool",
+     "default": "0"
+    },
+    {
+     "key": "SKIPNEW",
+     "label": "Skip up-to-date STEP files",
+     "type": "bool",
+     "default": "1"
+    }
+   ],
+   "group": "Drawings"
+  },
+  {
    "file": "GorselAktar.swb",
    "title": "Export images and BOM",
    "order": 8,

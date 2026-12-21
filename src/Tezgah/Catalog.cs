@@ -35,7 +35,7 @@ namespace Tezgah
         public const string OtherGroup = "Macros";
 
         // Ribbon group order; catalog.json gives each macro its "group".
-        public static readonly string[] BuiltInGroupOrder = { "Properties", "Sheet / Profile", "Drawings", "Assembly", "Design tools", OtherGroup };
+        public static readonly string[] BuiltInGroupOrder = { "Properties", "Sheet / Profile", "Drawings", "Export", "Assembly", "Design tools", OtherGroup };
 
         public static string UserFile => Path.Combine(Settings.Dir, "kullanici_makrolari.json");
 

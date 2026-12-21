@@ -48,12 +48,25 @@ macros:
       FOLDER: {label: Folder}
 
   TopluPDF.swb:
-    group: Drawings
+    group: Export
     title: Batch PDF
     description: Saves drawings as PDF (up-to-date PDFs are skipped).
     params:
       SCOPE: {label: Scope, choices: {folder: Drawings in folder, active: Open drawing}}
       FOLDER: {label: Folder}
+
+  TopluSTEP.swb:
+    group: Export
+    title: Batch STEP
+    description: Saves parts and assemblies as STEP (up-to-date STEP files are skipped); can also export every component of the open assembly separately.
+    params:
+      SCOPE: {label: Scope, choices: {folder: Parts/assemblies in folder, active: Open part/assembly}}
+      FOLDER: {label: Folder}
+      OUT: {label: Output folder, help: Empty = each STEP next to its model}
+      PARTS: {label: Parts}
+      ASMS: {label: Assemblies}
+      COMPONENTS: {label: Also every component of the open assembly}
+      SKIPNEW: {label: Skip up-to-date STEP files}
 
   OtomatikPatlatma.swb:
     group: Assembly
