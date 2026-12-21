@@ -360,7 +360,7 @@
      "from": "folder"
     }
    ],
-   "group": "Drawings"
+   "group": "Export"
   },
   {
    "file": "TopluSTEP.swb",
@@ -421,7 +421,7 @@
      "default": "1"
     }
    ],
-   "group": "Drawings"
+   "group": "Export"
   },
   {
    "file": "GorselAktar.swb",
